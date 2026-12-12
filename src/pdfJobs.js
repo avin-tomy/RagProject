@@ -156,9 +156,9 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
                     if (phase === 'graph') await update(pdf._id, { progress: pct });
                 },
             });
-            const warning = result.failedBatches
-                ? `Knowledge graph is incomplete: ${result.failedBatches} of ${result.totalBatches} extraction batches failed ` +
-                  '(usually rate limits). Click "Build Graph" to retry.'
+            const warning = result.failedPassages
+                ? `Knowledge graph is incomplete: ${result.failedPassages} of ${result.totalPassages} passages could not be extracted ` +
+                  '(model errors or rate limits). Click "Build Graph" to retry.'
                 : null;
             graphRetries.delete(String(pdf._id));
             await update(pdf._id, { status: 'indexed', phase: 'done', progress: 100, graphEnabled: true, warning });

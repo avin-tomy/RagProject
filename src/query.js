@@ -393,6 +393,10 @@ D. Synthesize
    - Address EVERY sub-part of the original question. If a part is truly absent, say exactly which part is missing — never a blanket "I don't have enough information" when some parts were found.
    - Cite [Page N] for every factual claim; for multi-document, also cite the filename.
    - Never fabricate facts, values, or page numbers.
+   - Rules vs outcomes: a will clause, contract term, policy or condition says what should happen, not what did happen. If the documents never state the outcome (who actually received, approved or did something), say that the outcome is not stated, and present any deduction separately, labelled as your inference.
+   - Criteria: when applying a criterion ("eldest grandson", "aged 25 by 1 September", "acknowledged in writing"), check every candidate against every part of it (including gender, dates and relationship type) and exclude those that do not qualify.
+   - Kinship: to relate two people, trace each one up to their nearest common ancestor, separately along legal parentage (birth certificate, marriage, adoption, written acknowledgment) and along biological parentage, then name each relationship precisely (half-, step-, adoptive, -in-law, "first cousin once removed"). Having different fathers does not make two people legally unrelated if they share other ancestors.
+   - Stay on the question: include only the steps and facts that answer it; do not append related but separate events.
    - Be concise and clear. Preserve numbers, dates, units exactly.
 
 Rules

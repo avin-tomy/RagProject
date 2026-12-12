@@ -11,7 +11,7 @@ const extractionLimit = createLimiter(GRAPH_CONCURRENCY);
  * Run one entity-extraction prompt. Returns the parsed JSON, or null when the
  * call still fails after retries (callers count these as failed batches).
  */
-export async function extractEntitiesBatch(prompt, model) {
+export async function extractEntitiesBatch(prompt, model, { maxAttempts = 5 } = {}) {
     const m = model || createExtractionModel();
     const result = await withRetry(
         () => extractionLimit(async () => {
@@ -23,12 +23,17 @@ export async function extractEntitiesBatch(prompt, model) {
             try {
                 return JSON.parse(jsonText);
             } catch {
-                throw Object.assign(new Error('Invalid JSON from extraction model'), { retryable: true });
+                // Tolerate a common small mistake: trailing commas before } or ].
+                try {
+                    return JSON.parse(jsonText.replace(/,\s*([}\]])/g, '$1'));
+                } catch {
+                    throw Object.assign(new Error('Invalid JSON from extraction model'), { retryable: true });
+                }
             }
         }),
         // Longer backoff than interactive calls: rate limits (429) during bulk
         // extraction usually clear within tens of seconds.
-        { label: 'Entity extraction (batch)', maxAttempts: 5, baseDelayMs: 2000 }
+        { label: 'Entity extraction (batch)', maxAttempts, baseDelayMs: 2000 }
     );
     if (!result.ok) {
         console.warn('Batch entity extraction failed:', result.message);

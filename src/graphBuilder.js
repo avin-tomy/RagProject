@@ -125,23 +125,19 @@ export async function buildKnowledgeGraph({ indexName, docName, documentId, chun
         .join('; ');
 
     const extractionModel = createExtractionModel();
-    let cursor = 0;
-    let doneCount = 0;
-    let failedBatches = 0;
-    async function worker() {
-        while (cursor < batches.length) {
-            const batch = batches[cursor++];
-            const passages = batch.map((b, j) => `--- Passage ${j + 1} ---\n${String(b.doc?.text || b.doc || '').slice(0, MAX_PASSAGE_CHARS)}`).join('\n\n');
-            const prompt = `You are an information extraction engine. Given ${batch.length} passages, extract entities and relations from EACH passage.
+
+    function extractionPrompt(items) {
+        const passages = items.map((b, j) => `--- Passage ${j + 1} ---\n${String(b.doc?.text || b.doc || '').slice(0, MAX_PASSAGE_CHARS)}`).join('\n\n');
+        return `You are an information extraction engine. Given ${items.length} passages, extract entities and relations from EACH passage.
 
 Return a JSON object with this shape:
 { "passages": [ { "entities": [{"name":"...","type":"...","description":"...","aliases":["..."]}], "relations": [{"from":"...","fromType":"...","to":"...","toType":"...","type":"RELATION_LABEL","evidence":"..."}] } ] }
 
-The "passages" array must have exactly ${batch.length} objects, one per passage, in order.
+The "passages" array must have exactly ${items.length} objects, one per passage, in order.
 
 Rules:
 - Entity types are short nouns (Organization, Person, Concept, Product, Metric, Amount, Date, Location, Regulation, Event, etc.).
-- Relation types are specific uppercase verbs (SUBSIDIARY_OF, OWNS_STAKE_IN, PROMOTED_BY, RATED_BY, HAS_RATING, REGULATED_BY, FUNDED_BY, BORROWS_FROM, PARTNER_OF, EMPLOYED_BY, LOCATED_IN, PART_OF, DEPENDS_ON, CAUSES, REQUIRES, DEFINES, USES, etc.). Avoid vague labels like RELATED_TO.
+- Relation types are specific uppercase verbs (PARENT_OF, CHILD_OF, SPOUSE_OF, SIBLING_OF, ADOPTED_BY, PARTNER_OF, SUBSIDIARY_OF, OWNS_STAKE_IN, PROMOTED_BY, RATED_BY, HAS_RATING, REGULATED_BY, FUNDED_BY, BORROWS_FROM, PARTNER_OF, EMPLOYED_BY, LOCATED_IN, PART_OF, DEPENDS_ON, CAUSES, REQUIRES, DEFINES, USES, etc.). Avoid vague labels like RELATED_TO.
 - "from" is the subject and "to" is the object: "Repco Bank holds 37% of RHFL" => from "Repco Bank", type OWNS_STAKE_IN, to "Repco Home Finance Limited".
 - Capture relations between entities even when they are expressed across sentences of the same passage, and relations that link an entity to its owners, parents, regulators, counterparties, dependencies, causes and effects.
 - Extract at most 15 entities and 15 relations per passage: the most important ones.
@@ -157,26 +153,43 @@ Rules:
 
 Passages:
 ${passages}`;
+    }
 
-            let results = batch.map(() => ({ entities: [], relations: [] }));
-            const r = await extractEntitiesBatch(prompt, extractionModel);
-            if (Array.isArray(r) && r.length === batch.length) {
-                results = r;
-            } else if (r && Array.isArray(r.passages) && r.passages.length === batch.length) {
-                results = r.passages;
-            } else if (r && !Array.isArray(r) && r.entities && batch.length === 1) {
-                results = [r];
+    function parseExtraction(r, n) {
+        if (Array.isArray(r) && r.length === n) return r;
+        if (r && Array.isArray(r.passages) && r.passages.length === n) return r.passages;
+        if (r && !Array.isArray(r) && r.entities && n === 1) return [r];
+        return null;
+    }
+
+    function record(item, data = {}) {
+        extracted.push({
+            chunkId: item.gc.id,
+            entities: (Array.isArray(data.entities) ? data.entities : []).filter((e) => e?.name),
+            relations: (Array.isArray(data.relations) ? data.relations : []).filter((rel) => rel?.from && rel?.to && rel?.type),
+        });
+    }
+
+    let cursor = 0;
+    let doneCount = 0;
+    let failedPassages = 0;
+    async function worker() {
+        while (cursor < batches.length) {
+            const batch = batches[cursor++];
+            const results = parseExtraction(await extractEntitiesBatch(extractionPrompt(batch), extractionModel, { maxAttempts: 3 }), batch.length);
+            if (results) {
+                batch.forEach((item, j) => record(item, results[j]));
             } else {
-                failedBatches++;
-            }
-
-            for (let j = 0; j < batch.length; j++) {
-                const data = results[j] || {};
-                extracted.push({
-                    chunkId: batch[j].gc.id,
-                    entities: (Array.isArray(data.entities) ? data.entities : []).filter((e) => e?.name),
-                    relations: (Array.isArray(data.relations) ? data.relations : []).filter((rel) => rel?.from && rel?.to && rel?.type),
-                });
+                // A multi-passage reply failed (malformed or truncated JSON on
+                // dense text): retry each passage on its own so one bad reply
+                // does not drop several passages from the graph.
+                for (const item of batch) {
+                    const single = batch.length > 1
+                        ? parseExtraction(await extractEntitiesBatch(extractionPrompt([item]), extractionModel, { maxAttempts: 3 }), 1)
+                        : null;
+                    if (single) record(item, single[0]);
+                    else { failedPassages++; record(item); }
+                }
             }
             doneCount += batch.length;
             const pct = Math.round((doneCount / candidates.length) * 100);
@@ -242,14 +255,14 @@ ${passages}`;
         `Graph built: ${uniqueEntities} entities, ${relations.length} relations ` +
         `(${definitions.length} abbreviations resolved) ` +
         `(skipped ${graphChunks.length - candidates.length} short chunks` +
-        `${failedBatches ? `, ${failedBatches}/${batches.length} extraction batches failed` : ''}).`
+        `${failedPassages ? `, ${failedPassages}/${candidates.length} passages could not be extracted` : ''}).`
     );
     report('graph', 100);
     report('done', 100);
     return {
         entities: uniqueEntities,
         relations: relations.length,
-        failedBatches,
-        totalBatches: batches.length,
+        failedPassages,
+        totalPassages: candidates.length,
     };
 }
