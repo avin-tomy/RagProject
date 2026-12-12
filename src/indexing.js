@@ -564,7 +564,6 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
         throw new Error(`Upsert failed: ${detail}`);
     }
 
-    if (buildGraph === undefined) buildGraph = process.env.GRAPH_RAG === 'true';
 
     const graphChunks = chunkedDocs.map((doc) => ({
         text: doc.pageContent,

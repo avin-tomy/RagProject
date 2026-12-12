@@ -43,7 +43,6 @@ cp .env.example .env
 | `NEO4J_URI` | no | – | Neo4j Aura connection URI |
 | `NEO4J_USERNAME` | no | – | Neo4j username |
 | `NEO4J_PASSWORD` | no | – | Neo4j password |
-| `GRAPH_RAG` | no | `false` | Enable graph building during indexing |
 | `AGENTIC_RAG` | no | `true` | Multi-step agentic retrieval; set `false` for single-shot retrieval |
 | `SCORE_THRESHOLD` | no | 0.1 | Min cosine similarity for a chunk |
 | `TOP_K` | no | 6 | Default chunks retrieved per search |
