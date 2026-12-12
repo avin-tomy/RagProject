@@ -19,6 +19,21 @@ import { parsePageNumber, isSimplePageQuestion } from './utils/documentMatcher.j
 import { pageRange } from './utils/pageRange.js';
 import { formatScoreRange } from './utils/scoreRange.js';
 
+// Full text of a failed call, including provider details that OpenRouter
+// nests under error.metadata.raw (its top-level message is generic).
+function errorDetails(result) {
+    const err = result?.error;
+    const parts = [result?.message, err?.message];
+    for (const extra of [err?.error, err?.error?.metadata?.raw, err?.cause?.message]) {
+        if (extra) parts.push(typeof extra === 'string' ? extra : JSON.stringify(extra));
+    }
+    return parts.filter(Boolean).join(' ');
+}
+
+// Models (by name) that rejected tool_choice "required"; they get automatic
+// tool choice from then on.
+const NO_FORCED_TOOL_CHOICE = new Set();
+
 const GRAPH_STATE_LABELS = {
     ready: 'ready',
     incomplete: 'ready but incomplete',
@@ -415,7 +430,15 @@ Rules
         ];
 
         const isGreeting = isConversational(question);
-        const boundModel = isGreeting ? agentModel : model.bindTools(agentTools, { tool_choice: 'required' });
+        // Force a tool call on the first step where the model supports it.
+        // Some models reject tool_choice "required"; for those, fall back to
+        // automatic tool choice (and remember it) instead of failing.
+        const modelKey = String(model?.model ?? model?.modelName ?? '');
+        const forcedToolChoiceSupported = !NO_FORCED_TOOL_CHOICE.has(modelKey);
+        const boundModel = isGreeting || !forcedToolChoiceSupported
+            ? agentModel
+            : model.bindTools(agentTools, { tool_choice: 'required' });
+        let nudgedToUseTools = false;
 
         let finalAnswer = null;
         let hasContext = false;
@@ -427,10 +450,18 @@ Rules
         while (steps < maxAgentSteps) {
             steps++;
             const modelToUse = (steps === 1 && !isGreeting) ? boundModel : agentModel;
-            const result = await withRetry(
+            let result = await withRetry(
                 () => modelToUse.invoke(messages),
                 { label: `Agent step ${steps}`, ...retryOptions }
             );
+            if (!result.ok && modelToUse !== agentModel && /tool_choice/i.test(errorDetails(result))) {
+                console.log(`Model "${modelKey}" does not support forced tool calls; using automatic tool choice.`);
+                NO_FORCED_TOOL_CHOICE.add(modelKey);
+                result = await withRetry(
+                    () => agentModel.invoke(messages),
+                    { label: `Agent step ${steps}`, ...retryOptions }
+                );
+            }
             if (!result.ok) {
                 throw new Error(`Agent model call failed: ${result.message}`);
             }
@@ -439,6 +470,15 @@ Rules
             messages.push(ai);
 
             const toolCalls = ai.tool_calls ?? [];
+            if (toolCalls.length === 0 && !searched && !nudgedToUseTools && !isGreeting && steps < maxAgentSteps) {
+                // Without forced tool choice a model may answer from memory.
+                // Ask once for evidence before accepting an answer.
+                nudgedToUseTools = true;
+                messages.push(new HumanMessage(
+                    'Do not answer from memory. Use the tools to find the evidence in the documents first, then answer with citations.'
+                ));
+                continue;
+            }
             if (toolCalls.length === 0) {
                 const candidate = toText(ai.content);
                 // One extra retrieval round for a blanket refusal. Partial answers

@@ -136,3 +136,37 @@ test('loadHistory keeps only the most recent messages', () => {
     session.loadHistory(Array.from({ length: 10 }, (_, i) => (i % 2 ? new AIMessage(`a${i}`) : new HumanMessage(`q${i}`))));
     assert.deepEqual(session.chatHistory.map((m) => m.content), ['q6', 'a7', 'q8', 'a9']);
 });
+
+test('models that reject tool_choice "required" fall back to automatic tool choice', async (t) => {
+    silenceConsole(t);
+    const vectorStore = { async similaritySearchWithScore() { return [hit('RHFL is a housing finance company.', 2)]; } };
+    const responses = [
+        // Without forced tools the model first tries to answer from memory...
+        { content: 'RHFL is a bank.' },
+        // ...is asked to use tools, searches, then answers with a citation.
+        { content: '', tool_calls: [{ id: 's1', name: 'search_documents', args: { query: 'RHFL' } }] },
+        { content: 'RHFL is a housing finance company [Page 2].' },
+    ];
+    let i = 0;
+    const calls = [];
+    const model = {
+        bindTools(_tools, opts) {
+            return {
+                async invoke(msgs) {
+                    if (opts?.tool_choice === 'required') {
+                        throw Object.assign(new Error('400 tool_choice: type "any" is not supported for this model'), { status: 400 });
+                    }
+                    calls.push(msgs);
+                    return responses[Math.min(i++, responses.length - 1)];
+                },
+            };
+        },
+        async invoke() { return { content: 'x' }; },
+    };
+    // Non-enumerable, like a real model's name, so LangChain does not treat it as a step.
+    Object.defineProperty(model, 'model', { value: 'strict-provider-model', enumerable: false });
+    const session = createChatSession({ vectorStore, model, agentic: true, maxAgentSteps: 5 });
+    await session.chatting('What is RHFL?');
+    assert.equal(session.chatHistory.at(-1).content, 'RHFL is a housing finance company [Page 2].');
+    assert.ok(calls.some((msgs) => msgs.some((m) => /Do not answer from memory/.test(String(m.content)))));
+});
