@@ -98,7 +98,7 @@ npm run test:syntax # syntax checks only
 
 The app is tuned for questions about how things are connected (ownership and control chains, who links X and Y, dependencies, indirect effects):
 
-- **Knowledge graph on by default** for every upload (opt out per upload in the UI). The PDF is searchable immediately; the graph is built in the background.
+- **Knowledge graph per upload**: tick "Build knowledge graph" when uploading (unticked by default), or click "Build Graph" on an indexed PDF later. Relationship tools need a graph for the PDF; without one the agent falls back to searching each pair of entities. The PDF is searchable immediately; the graph is built in the background.
 - **Alias resolution**: abbreviations defined in the document ("Repco Home Finance Limited (RHFL)"), aliases reported by the extraction model, and acronym matching merge "RHFL" and "Repco Home Finance Limited" into one node, so chains do not break. Names already in the graph from other documents are reused, which links documents together.
 - **Provenance on every relation**: evidence quotes, source chunks and page numbers, so each hop of an answer can be cited.
 - **Entity linking** from the question via a Neo4j full-text index over names and aliases (exact, alias and fuzzy matches).
