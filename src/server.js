@@ -124,11 +124,22 @@ const jobs = createPdfJobs({
     onDocumentsChanged: (userId) => chunkCache.invalidate(userId),
 });
 
-// ---------- Mongo connection ----------
-if (!MONGODB_URI) {
-    console.error('MONGODB_URI is not set in .env');
+// ---------- Required configuration ----------
+// The knowledge graph (Neo4j) is a core feature: relationship questions
+// depend on it. Missing credentials are a setup error, so fail fast. (A
+// configured but temporarily unreachable database is handled differently:
+// the server runs and graph builds wait and retry.)
+const REQUIRED_ENV = ['MONGODB_URI', 'OPENROUTER_API_KEY', 'PINECONE_API_KEY', 'NEO4J_URI', 'NEO4J_USERNAME', 'NEO4J_PASSWORD'];
+const missingEnv = REQUIRED_ENV.filter((name) => !process.env[name]?.trim());
+if (missingEnv.length) {
+    console.error(
+        `Missing required environment variable(s): ${missingEnv.join(', ')}. ` +
+        'Set them in .env (local) or in Railway → Variables. See .env.example.'
+    );
     process.exit(1);
 }
+
+// ---------- Mongo connection ----------
 try {
     await mongoose.connect(MONGODB_URI);
     console.log('Connected to MongoDB Atlas');
@@ -139,22 +150,21 @@ try {
         console.warn('Could not migrate embedded chunks:', err.message);
     }
 
-    // Neo4j: connect now if possible, otherwise reconnect automatically later
-    // (graph jobs wait for it). The keep-alive also stops idle hosted
-    // instances from pausing.
+    // Neo4j (credentials checked above): connect now if possible, otherwise
+    // reconnect automatically later (graph jobs wait for it). The keep-alive
+    // also stops idle hosted instances from pausing.
     graph.configureGraph({
-        uri: process.env.NEO4J_URI,
-        username: process.env.NEO4J_USERNAME,
+        uri: process.env.NEO4J_URI.trim(),
+        username: process.env.NEO4J_USERNAME.trim(),
         password: process.env.NEO4J_PASSWORD,
     });
-    if (graph.isGraphConfigured()) {
-        if (!(await graph.ensureGraphConnected({ force: true }))) {
-            console.warn('Neo4j is not reachable yet; graph features will reconnect automatically.');
-        }
-        graph.startKeepAlive();
-    } else {
-        console.log('Neo4j not configured (graph features disabled).');
+    if (!(await graph.ensureGraphConnected({ force: true }))) {
+        console.warn(
+            'Neo4j is configured but not reachable right now (check NEO4J_URI/credentials, or resume a paused ' +
+            'Aura instance). The app keeps running; graph builds will wait and reconnect automatically.'
+        );
     }
+    graph.startKeepAlive();
 
     // Re-queue uploads and graph builds interrupted by a restart.
     try {

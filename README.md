@@ -16,7 +16,7 @@ question -> embedding -> Pinecone top-K (filtered by doc) -> score filter -> LLM
 - An [OpenRouter API key](https://openrouter.ai/keys) (all chat, embedding and extraction models are called through OpenRouter)
 - A [Pinecone API key](https://app.pinecone.io)
 - A [MongoDB Atlas](https://www.mongodb.com/atlas) connection string
-- (Optional) A [Neo4j Aura](https://neo4j.com/cloud/aura/) instance for graph RAG
+- A [Neo4j Aura](https://neo4j.com/cloud/aura/) instance (knowledge graph for relationship questions)
 
 ## Setup
 
@@ -40,9 +40,9 @@ cp .env.example .env
 | `OPENROUTER_EMBEDDING_MODEL` | no | `perplexity/pplx-embed-v1-0.6b` | Embedding model on OpenRouter |
 | `EMBEDDING_DIMENSION` | no | 1024 | Must match the embedding model and the Pinecone index. Changing the embedding model requires re-indexing |
 | `EXTRACTION_MODEL` | no | chat model | Model for entity extraction |
-| `NEO4J_URI` | no | – | Neo4j Aura connection URI |
-| `NEO4J_USERNAME` | no | – | Neo4j username |
-| `NEO4J_PASSWORD` | no | – | Neo4j password |
+| `NEO4J_URI` | yes | – | Neo4j (Aura) connection URI: the knowledge graph for relationship questions |
+| `NEO4J_USERNAME` | yes | – | Neo4j username |
+| `NEO4J_PASSWORD` | yes | – | Neo4j password |
 | `AGENTIC_RAG` | no | `true` | Multi-step agentic retrieval; set `false` for single-shot retrieval |
 | `SCORE_THRESHOLD` | no | 0.1 | Min cosine similarity for a chunk |
 | `TOP_K` | no | 6 | Default chunks retrieved per search |
