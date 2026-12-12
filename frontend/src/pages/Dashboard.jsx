@@ -20,6 +20,8 @@ export default function Dashboard() {
   const [uploadErrors, setUploadErrors] = useState([]);
   // Off by default; tick it (or use "Build Graph" later) for relationship questions.
   const [buildGraph, setBuildGraph] = useState(false);
+  // Knowledge-graph database status from the server: { configured, connected }
+  const [graphInfo, setGraphInfo] = useState({ configured: true, connected: true });
   const [selectedDocs, setSelectedDocs] = useState([]);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const tempCounter = useRef(0);
@@ -30,6 +32,7 @@ export default function Dashboard() {
       if (res.status === 401) return;
       const data = await res.json();
       if (res.ok) {
+        if (data.graph) setGraphInfo(data.graph);
         // Keep placeholders for files that are still uploading from this browser.
         setPdfs(prev => [
           ...prev.filter(p => String(p.id).startsWith('tmp-') && p.status === 'uploading'),
@@ -170,12 +173,14 @@ export default function Dashboard() {
           <UploadZone onUpload={handleUpload} />
           <label style={{
             display: 'flex', alignItems: 'flex-start', gap: 10, marginTop: 14,
-            padding: '12px 14px', borderRadius: 10, cursor: 'pointer',
-            border: `1px solid ${buildGraph ? 'var(--accent)' : 'var(--card-border)'}`,
-            background: buildGraph ? 'rgba(79,70,229,0.06)' : '#f9fafb',
+            padding: '12px 14px', borderRadius: 10, cursor: graphInfo.configured ? 'pointer' : 'not-allowed',
+            opacity: graphInfo.configured ? 1 : 0.6,
+            border: `1px solid ${buildGraph && graphInfo.configured ? 'var(--accent)' : 'var(--card-border)'}`,
+            background: buildGraph && graphInfo.configured ? 'rgba(79,70,229,0.06)' : '#f9fafb',
             transition: 'all .15s',
           }}>
-            <input type="checkbox" checked={buildGraph} onChange={e => setBuildGraph(e.target.checked)}
+            <input type="checkbox" checked={buildGraph && graphInfo.configured} disabled={!graphInfo.configured}
+              onChange={e => setBuildGraph(e.target.checked)}
               style={{ marginTop: 2, width: 16, height: 16, accentColor: 'var(--accent)' }} />
             <div>
               <div style={{ fontWeight: 600, fontSize: 14, color: 'var(--text)' }}>
@@ -184,6 +189,16 @@ export default function Dashboard() {
               <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
                 Recommended for questions about how things are connected. Extracts entities and relationships. The PDF is searchable right away; the graph is built in the background (a few minutes for large PDFs).
               </div>
+              {!graphInfo.configured && (
+                <div style={{ fontSize: 12, color: 'var(--danger)', marginTop: 4 }}>
+                  Unavailable: the knowledge-graph database is not configured on the server.
+                </div>
+              )}
+              {graphInfo.configured && !graphInfo.connected && (
+                <div style={{ fontSize: 12, color: '#b45309', marginTop: 4 }}>
+                  The graph database is not reachable right now. You can still tick this: graphs are built automatically once it reconnects.
+                </div>
+              )}
             </div>
           </label>
           {Object.entries(uploads).map(([id, u]) => (
@@ -206,7 +221,7 @@ export default function Dashboard() {
         <div className="panel">
           <h2>Your PDFs</h2>
           <p className="hint">{pdfs.length} file{pdfs.length === 1 ? '' : 's'} in your workspace.</p>
-          <PdfList items={pdfs.map(p => ({ id: p.id || p._id, name: p.name, size: p.size, uploadedAt: p.uploadedAt, status: p.status, phase: p.phase, progress: p.progress, graphEnabled: p.graphEnabled, error: p.error, warning: p.warning, queuePosition: p.queuePosition, canRetry: p.canRetry, graphQueued: p.graphQueued }))} onRemove={removePdf} onBuildGraph={handleBuildGraph} onRetry={handleRetry} />
+          <PdfList items={pdfs.map(p => ({ id: p.id || p._id, name: p.name, size: p.size, uploadedAt: p.uploadedAt, status: p.status, phase: p.phase, progress: p.progress, graphEnabled: p.graphEnabled, error: p.error, warning: p.warning, queuePosition: p.queuePosition, canRetry: p.canRetry, graphQueued: p.graphQueued, graphState: p.graphState }))} onRemove={removePdf} onBuildGraph={handleBuildGraph} onRetry={handleRetry} />
         </div>
       </div>
 

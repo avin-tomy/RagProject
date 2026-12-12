@@ -7,7 +7,10 @@ let driver = null;
 
 export async function initGraph(uri, username, password) {
     if (!uri) return null;
-    const d = neo4j.driver(uri, neo4j.auth.basic(username, password));
+    const d = neo4j.driver(uri, neo4j.auth.basic(username, password), {
+        connectionTimeout: 15000,
+        connectionAcquisitionTimeout: 20000,
+    });
     try {
         await d.verifyConnectivity();
     } catch (err) {
@@ -25,8 +28,90 @@ export function getDriver() {
 }
 
 export async function closeGraph() {
+    if (keepAliveTimer) clearInterval(keepAliveTimer);
+    keepAliveTimer = null;
     if (driver) await driver.close();
     driver = null;
+}
+
+// ---------- Connection management ----------
+//
+// Neo4j is connected lazily and reconnected automatically: if the database is
+// unreachable at startup (e.g. a paused Aura Free instance) or drops later,
+// the next graph job, upload or question tries again instead of graph
+// features staying off until the server restarts.
+
+const RECONNECT_COOLDOWN_MS = 30 * 1000;
+let connectConfig = null;
+let lastAttempt = 0;
+let connecting = null;
+let keepAliveTimer = null;
+
+export function configureGraph({ uri, username, password } = {}) {
+    connectConfig = uri ? { uri, username, password } : null;
+}
+
+/** Whether Neo4j credentials are configured at all (NEO4J_URI etc.). */
+export function isGraphConfigured() {
+    return Boolean(connectConfig);
+}
+
+/**
+ * Return a connected driver, connecting if needed. Attempts are rate-limited
+ * (unless `force`) so an unreachable database does not slow every request.
+ */
+export async function ensureGraphConnected({ force = false } = {}) {
+    if (driver) return driver;
+    if (!connectConfig) return null;
+    if (connecting) return connecting;
+    if (!force && Date.now() - lastAttempt < RECONNECT_COOLDOWN_MS) return null;
+    lastAttempt = Date.now();
+    connecting = (async () => {
+        const d = await initGraph(connectConfig.uri, connectConfig.username, connectConfig.password);
+        if (!d) return null;
+        const s = d.session();
+        try { await ensureGraphSchema(s); } finally { await s.close(); }
+        console.log('Connected to Neo4j');
+        return d;
+    })().catch((err) => {
+        console.warn('Neo4j connection failed:', err.message);
+        return null;
+    }).finally(() => { connecting = null; });
+    return connecting;
+}
+
+/** Errors that mean the database is unreachable (retry later), not a bad query. */
+export function isGraphUnavailableError(err) {
+    const text = `${err?.code || ''} ${err?.message || ''}`;
+    return /ServiceUnavailable|SessionExpired|Could not perform discovery|No routing servers|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|Connection was closed|Failed to connect/i.test(text);
+}
+
+/** Drop a broken driver so the next ensureGraphConnected() reconnects. */
+export async function markGraphUnavailable() {
+    const d = driver;
+    driver = null;
+    lastAttempt = 0;
+    if (d) { try { await d.close(); } catch { /* ignore */ } }
+}
+
+/**
+ * Run a tiny query periodically. Keeps the connection healthy, reconnects
+ * after outages, and counts as activity for hosted instances that pause
+ * when idle (such as Neo4j Aura Free).
+ */
+export function startKeepAlive(intervalMs = 6 * 60 * 60 * 1000) {
+    if (keepAliveTimer || !connectConfig) return;
+    keepAliveTimer = setInterval(async () => {
+        const d = await ensureGraphConnected({ force: true });
+        if (!d) return;
+        try {
+            await d.executeQuery('RETURN 1');
+        } catch (err) {
+            console.warn('Neo4j keep-alive failed:', err.message);
+            if (isGraphUnavailableError(err)) await markGraphUnavailable();
+        }
+    }, intervalMs);
+    keepAliveTimer.unref?.();
 }
 
 export async function ensureGraphSchema(session) {

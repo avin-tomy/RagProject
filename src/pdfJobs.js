@@ -74,7 +74,9 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
         }
 
         await removeFile(pdf.storedPath);
-        const wantsGraph = pdf.graphRequested && graph.getDriver();
+        // Queue the graph even if Neo4j is briefly unreachable: the graph job
+        // waits and retries instead of silently skipping it.
+        const wantsGraph = pdf.graphRequested && graph.isGraphConfigured();
         await update(pdf._id, {
             status: 'indexed',
             phase: wantsGraph ? 'graph-queued' : 'done',
@@ -85,11 +87,41 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
     }
 
     // ---- Knowledge graph ----------------------------------------------------
+    // Retry schedule while Neo4j is unreachable: 1, 2, 5, 10 minutes, then
+    // every 15 minutes for about 12 hours in total.
+    const RETRY_DELAYS_MIN = [1, 2, 5, 10, ...Array(46).fill(15)];
+    const graphRetries = new Map(); // pdfId -> attempts so far
+
+    async function waitForGraphDatabase(pdf) {
+        const id = String(pdf._id);
+        const attempt = graphRetries.get(id) || 0;
+        if (attempt >= RETRY_DELAYS_MIN.length) {
+            graphRetries.delete(id);
+            await update(pdf._id, {
+                status: 'indexed', phase: 'done', graphEnabled: false,
+                warning: 'Knowledge graph not built: the graph database (Neo4j) was unreachable for several hours. Click "Build Graph" to try again.',
+            });
+            return;
+        }
+        graphRetries.set(id, attempt + 1);
+        const delay = RETRY_DELAYS_MIN[attempt];
+        await update(pdf._id, {
+            status: 'indexed', phase: 'graph-queued',
+            warning: `Waiting for the graph database (Neo4j) to become reachable; retrying automatically in ${delay} min. The PDF is already searchable.`,
+        });
+        const timer = setTimeout(() => enqueueGraph(pdf), delay * 60 * 1000);
+        timer.unref?.();
+    }
+
     async function runGraphJob(pdfId) {
         const pdf = await Pdf.findById(pdfId).lean();
         if (!pdf || pdf.status !== 'indexed') return;
-        if (!graph.getDriver()) {
-            await update(pdf._id, { phase: 'done', warning: 'Knowledge graph not built: Neo4j is not available.' });
+        if (!graph.isGraphConfigured()) {
+            await update(pdf._id, { phase: 'done', warning: 'Knowledge graph not built: Neo4j is not configured on the server.' });
+            return;
+        }
+        if (!(await graph.ensureGraphConnected({ force: true }))) {
+            await waitForGraphDatabase(pdf);
             return;
         }
 
@@ -128,8 +160,16 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
                 ? `Knowledge graph is incomplete: ${result.failedBatches} of ${result.totalBatches} extraction batches failed ` +
                   '(usually rate limits). Click "Build Graph" to retry.'
                 : null;
+            graphRetries.delete(String(pdf._id));
             await update(pdf._id, { status: 'indexed', phase: 'done', progress: 100, graphEnabled: true, warning });
         } catch (err) {
+            if (graph.isGraphUnavailableError(err)) {
+                // Lost the database mid-build: reconnect and rebuild later.
+                console.warn('Graph database unreachable during build of', pdf._id.toString(), '- will retry');
+                await graph.markGraphUnavailable();
+                await waitForGraphDatabase(pdf);
+                return;
+            }
             console.error('Graph build failed for', pdf._id.toString(), err.message);
             await update(pdf._id, {
                 status: 'indexed', phase: 'done', progress: 100, graphEnabled: false,

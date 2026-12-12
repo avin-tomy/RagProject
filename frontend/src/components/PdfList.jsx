@@ -27,6 +27,9 @@ export default function PdfList({ items, onRemove, onBuildGraph, onRetry }) {
                     Waiting to be indexed{item.queuePosition ? ` (position ${item.queuePosition} in queue)` : ''}…
                   </div>
                 )}
+                {item.status === 'indexed' && !item.graphQueued && item.graphState === 'ready' && (
+                  <div className="meta" style={{ color: '#047857' }}>Knowledge graph ready</div>
+                )}
                 {item.graphQueued && (
                   <div className="meta">
                     Searchable now · knowledge graph queued{item.queuePosition ? ` (position ${item.queuePosition})` : ''}…

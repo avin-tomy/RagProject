@@ -104,6 +104,10 @@ The app is tuned for questions about how things are connected (ownership and con
 - **Entity linking** from the question via a Neo4j full-text index over names and aliases (exact, alias and fuzzy matches).
 - **Agent playbook** for relationship questions: explore all entities at once, confirm each hop in its source passage, search for missing links, and answer hop by hop, separating stated links from inferred ones.
 
+- **Graph status everywhere**: each PDF shows "Knowledge graph ready", queued (with position), being built, or a warning; the agent is told which documents have a graph and uses search for the others.
+- **Resilient to Neo4j outages**: the server connects lazily and reconnects automatically; graph builds wait and retry (1, 2, 5, 10, then every 15 minutes for about 12 hours) instead of being skipped; a keep-alive query every 6 hours keeps the connection healthy and counts as activity for idle-pausing hosted instances. The checkbox is disabled when Neo4j is not configured, and the UI says when it is unreachable.
+- **Cross-document chains**: the same entity in several PDFs is one graph node, so a chain can run through several documents, with each hop cited to its document and page.
+
 Rebuild graphs of PDFs indexed before this version ("Build Graph") to get aliases and page citations on relations.
 
 ## Multiple PDFs and users

@@ -19,6 +19,15 @@ import { parsePageNumber, isSimplePageQuestion } from './utils/documentMatcher.j
 import { pageRange } from './utils/pageRange.js';
 import { formatScoreRange } from './utils/scoreRange.js';
 
+const GRAPH_STATE_LABELS = {
+    ready: 'ready',
+    incomplete: 'ready but incomplete',
+    building: 'being built (partial)',
+    queued: 'not built yet',
+    failed: 'not available',
+    none: 'not built',
+};
+
 export const FALLBACK_ANSWER = "I don't have enough information to answer that question.";
 
 function toText(content) {
@@ -319,7 +328,12 @@ export function createChatSession({
         }
 
         const docList = docs.length
-            ? docs.map((d) => `- ${d.name}${d.pageCount ? ` (${d.pageCount} pages)` : ''}`).join('\n')
+            ? docs.map((d) => {
+                const parts = [];
+                if (d.pageCount) parts.push(`${d.pageCount} pages`);
+                if (d.graphState) parts.push(`knowledge graph: ${GRAPH_STATE_LABELS[d.graphState] || d.graphState}`);
+                return `- ${d.name}${parts.length ? ` (${parts.join(', ')})` : ''}`;
+            }).join('\n')
             : '(no documents indexed yet — tell the user to upload a PDF first)';
 
         const graphAvailable = Boolean(toolByName.query_graph);
@@ -333,7 +347,9 @@ export function createChatSession({
    2. Call explore_relationship with all of them in one call. It resolves abbreviations/aliases and returns connecting chains, each entity's direct relations, and source passages.
    3. Treat graph hops as leads, not proof: confirm each hop you use in the returned passages; if a hop has no passage, verify it with search_documents ("<A> <B>") or get_page_content on its page.
    4. Fill gaps: for pairs with no connection, search each pair explicitly, and explore intermediate entities that appear in the direct relations (query_graph "neighbors" with hops 2-3, or "path").
-   5. Look for every kind of link the question allows: ownership/stakes, parent/subsidiary, promoter, lender/borrower, rating/rated-by, regulator, contracts, people and roles, causes/effects, dependencies, time order.`
+   5. Look for every kind of link the question allows: ownership/stakes, parent/subsidiary, promoter, lender/borrower, rating/rated-by, regulator, contracts, people and roles, causes/effects, dependencies, time order.
+   6. Documents whose knowledge graph is not ready are only reachable through search: for them, search each entity and each pair of entities, and read the pages where two of them appear together.
+   7. Across documents, the same entity is one graph node, so chains can span several PDFs; cite the document for every hop.`
             : `   1. List every entity in the question, including implied ones.
    2. Search for each entity's relationships separately, then search each pair together ("<A> <B>").
    3. Read the full pages of passages that mention two of the entities; follow references to other pages.
@@ -364,7 +380,7 @@ B. Retrieval strategy
 
 R. Relationship questions (how is X related to Y, chains of ownership/control/dependency, who/what connects them, indirect effects, "everything linked to X")
 ${relationshipSteps}
-   6. Answer with the chain hop by hop, e.g. "A —owns 37.1% of→ B [Page 3] —whose debt is rated by→ C [Page 1]". Say which links are stated explicitly and which you inferred by combining facts, and state plainly if no connection is supported by the documents.
+   Then: answer with the chain hop by hop, e.g. "A —owns 37.1% of→ B [Page 3] —whose debt is rated by→ C [Page 1]". Say which links are stated explicitly and which you inferred by combining facts, and state plainly if no connection is supported by the documents.
 
 C. Iterate before concluding
    - Do not declare "not enough information" until you have run at least 3 varied searches with different phrasing and fetched full pages of promising results.

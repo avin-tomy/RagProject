@@ -139,17 +139,19 @@ try {
         console.warn('Could not migrate embedded chunks:', err.message);
     }
 
-    if (process.env.NEO4J_URI) {
-        try {
-            const drv = await graph.initGraph(process.env.NEO4J_URI, process.env.NEO4J_USERNAME, process.env.NEO4J_PASSWORD);
-            if (!drv) throw new Error('Neo4j connectivity check failed');
-            const s = drv.session();
-            await graph.ensureGraphSchema(s);
-            await s.close();
-            console.log('Connected to Neo4j Aura');
-        } catch (err) {
-            console.warn('Neo4j setup failed (graph features disabled):', err.message);
+    // Neo4j: connect now if possible, otherwise reconnect automatically later
+    // (graph jobs wait for it). The keep-alive also stops idle hosted
+    // instances from pausing.
+    graph.configureGraph({
+        uri: process.env.NEO4J_URI,
+        username: process.env.NEO4J_USERNAME,
+        password: process.env.NEO4J_PASSWORD,
+    });
+    if (graph.isGraphConfigured()) {
+        if (!(await graph.ensureGraphConnected({ force: true }))) {
+            console.warn('Neo4j is not reachable yet; graph features will reconnect automatically.');
         }
+        graph.startKeepAlive();
     } else {
         console.log('Neo4j not configured (graph features disabled).');
     }
@@ -269,9 +271,12 @@ app.post('/api/pdfs', authMiddleware, checkUploadLimits, uploadSingle, async (re
             docName: path.basename(req.file.path),
             size: req.file.size,
             status: 'queued',
-            graphRequested: buildGraph && !!graph.getDriver(),
+            graphRequested: buildGraph && graph.isGraphConfigured(),
             graphEnabled: false,
             indexName: user.pineconeIndexName,
+            ...(buildGraph && !graph.isGraphConfigured()
+                ? { warning: 'Knowledge graph not built: Neo4j is not configured on the server.' }
+                : {}),
         });
 
         jobs.enqueueIndex(pdf);
@@ -287,7 +292,7 @@ app.get('/api/pdfs', authMiddleware, async (req, res) => {
     try {
         // Metadata only: the dashboard polls this while anything is indexing.
         const pdfs = await Pdf.find({ userId: req.user.id }).sort({ createdAt: -1 }).lean();
-        res.json({ pdfs: withDisplayNames(pdfs).map(serializePdf) });
+        res.json({ pdfs: withDisplayNames(pdfs).map(serializePdf), graph: await graphStatus() });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -315,14 +320,18 @@ app.post('/api/pdfs/:id/build-graph', authMiddleware, async (req, res) => {
     try {
         const pdf = await Pdf.findOne({ _id: req.params.id, userId: req.user.id }).lean();
         if (!pdf) return res.status(404).json({ error: 'Not found' });
-        if (!graph.getDriver()) {
+        if (!graph.isGraphConfigured()) {
             return res.status(400).json({ error: 'Neo4j is not configured on the server' });
         }
         if (pdf.status !== 'indexed') {
             return res.status(400).json({ error: 'The PDF must finish indexing before a graph can be built' });
         }
-        const capacity = await graph.checkCapacity();
-        if (!capacity.ok) return res.status(507).json({ error: capacity.message });
+        // If the database is reachable, refuse early when it is full. If it is
+        // not reachable, queue anyway: the job waits and retries.
+        if (await graph.ensureGraphConnected({ force: true })) {
+            const capacity = await graph.checkCapacity();
+            if (!capacity.ok) return res.status(507).json({ error: capacity.message });
+        }
 
         await Pdf.updateOne({ _id: pdf._id }, { $set: { phase: 'graph-queued', graphRequested: true, warning: null } });
         jobs.enqueueGraph(pdf);
@@ -346,6 +355,19 @@ app.delete('/api/pdfs/:id', authMiddleware, async (req, res) => {
     }
 });
 
+async function graphStatus() {
+    const configured = graph.isGraphConfigured();
+    const connected = configured && Boolean(await graph.ensureGraphConnected());
+    return { configured, connected };
+}
+
+function graphState(p) {
+    if (p.phase === 'graph') return 'building';
+    if (p.phase === 'graph-queued') return 'queued';
+    if (p.graphEnabled) return p.warning ? 'incomplete' : 'ready';
+    return p.graphRequested && p.warning ? 'failed' : 'none';
+}
+
 function serializePdf(p) {
     const queued = p.status === 'queued' || p.phase === 'graph-queued';
     return {
@@ -357,6 +379,7 @@ function serializePdf(p) {
         progress: p.progress || 0,
         graphEnabled: p.graphEnabled || false,
         graphQueued: p.phase === 'graph-queued',
+        graphState: graphState(p),
         queuePosition: queued ? jobs.queuePosition(p) : 0,
         error: p.error,
         warning: p.warning,
@@ -423,7 +446,7 @@ app.post('/api/query', authMiddleware, async (req, res) => {
         // Documents the user may query. Display names are computed over all of
         // the user's PDFs so they match what the dashboard shows.
         const allPdfs = withDisplayNames(await Pdf.find({ userId: user._id })
-            .select('originalName createdAt status phase pageCount chunkCount')
+            .select('originalName createdAt status phase pageCount chunkCount graphEnabled graphRequested warning')
             .lean());
         const queryable = allPdfs
             .filter((p) => p.status === 'indexed' || (p.status === 'indexing' && p.phase === 'graph'))
@@ -432,6 +455,7 @@ app.post('/api/query', authMiddleware, async (req, res) => {
                 documentId: p._id.toString(),
                 pageCount: p.pageCount || 0,
                 chunkCount: p.chunkCount || 0,
+                graphState: graphState(p),
             }));
         if (queryable.length === 0) {
             return reply('No documents are indexed yet. Please upload a PDF first, then ask your question.');
@@ -472,6 +496,10 @@ app.post('/api/query', authMiddleware, async (req, res) => {
 
         // Always filter vectors to known, indexed documents of this user.
         const documentFilter = { documentId: { $in: documents.map((d) => d.documentId) } };
+
+        // Reconnect to Neo4j if it dropped (rate-limited), so graph tools are
+        // available whenever the database is reachable.
+        if (graph.isGraphConfigured()) await graph.ensureGraphConnected();
 
         // Cached per user across questions; tools restrict it to `documents`.
         const chunkStore = await chunkCache.get(user._id.toString(), queryable);
