@@ -1,6 +1,8 @@
 import neo4j from 'neo4j-driver';
 import { GRAPH_MAX_NODES, GRAPH_MAX_RELATIONSHIPS } from './config.js';
 
+export const ENTITY_SEARCH_INDEX = 'entity_search';
+
 let driver = null;
 
 export async function initGraph(uri, username, password) {
@@ -39,6 +41,11 @@ export async function ensureGraphSchema(session) {
     const indexes = [
         'CREATE INDEX entity_type IF NOT EXISTS FOR (e:Entity) ON (e.type)',
         'CREATE INDEX entity_name IF NOT EXISTS FOR (e:Entity) ON (e.name)',
+        'CREATE INDEX entity_index IF NOT EXISTS FOR (e:Entity) ON (e.indexName)',
+        'CREATE INDEX chunk_index IF NOT EXISTS FOR (c:Chunk) ON (c.indexName, c.id)',
+        // Fuzzy entity lookup by name or alias, used to link the entities in a
+        // question to graph nodes ("RHFL", "Repco Home Finance", "Repco HFL").
+        `CREATE FULLTEXT INDEX ${ENTITY_SEARCH_INDEX} IF NOT EXISTS FOR (e:Entity) ON EACH [e.name, e.aliasText]`,
     ];
     for (const i of indexes) {
         try { await session.run(i); } catch (e) { /* ignore */ }
@@ -249,20 +256,92 @@ export async function checkCapacity({
     }
 }
 
-// Existing entity names/types in this index, used to merge new mentions with
-// entities extracted from other documents.
+// Existing entity names/types/aliases in this index, used to merge new
+// mentions with entities extracted from other documents.
 export async function listEntityKeys(indexName) {
     if (!driver) return [];
     const session = driver.session({ defaultAccessMode: neo4j.session.READ });
     try {
         const r = await session.run(
-            'MATCH (e:Entity {indexName: $indexName}) RETURN e.name AS name, e.type AS type',
+            'MATCH (e:Entity {indexName: $indexName}) RETURN e.name AS name, e.type AS type, coalesce(e.aliases, []) AS aliases',
             { indexName }
         );
-        return r.records.map((rec) => ({ name: rec.get('name'), type: rec.get('type') }));
+        return r.records.map((rec) => ({ name: rec.get('name'), type: rec.get('type'), aliases: rec.get('aliases') }));
     } finally {
         await session.close();
     }
+}
+
+const LUCENE_SPECIAL = /[+\-&|!(){}\[\]^"~*?:\\/]/g;
+
+/** Lucene query for fuzzy entity lookup: exact phrase boosted, then fuzzy terms. */
+export function entitySearchQuery(mention) {
+    const terms = String(mention || '').replace(LUCENE_SPECIAL, ' ').split(/\s+/).filter(Boolean).slice(0, 8);
+    if (terms.length === 0) return '';
+    const phrase = `"${terms.join(' ')}"^4`;
+    const fuzzy = terms.map((t) => (t.length >= 5 ? `${t}~1` : t)).join(' AND ');
+    return `${phrase} OR (${fuzzy})`;
+}
+
+/**
+ * Link a mention from a question ("RHFL", "repco home finance", "the rating
+ * agency ICRA") to entity nodes. Exact name/alias matches come first, then
+ * fuzzy full-text matches. Only entities mentioned by the allowed documents
+ * are returned.
+ *
+ * @returns {Promise<Array<{ name: string, type: string, score: number }>>}
+ */
+export async function linkEntities(indexName, mention, { documentIds = null, limit = 3 } = {}) {
+    if (!driver) return [];
+    const m = String(mention || '').trim();
+    if (!m) return [];
+    const params = { m, docIds: documentIds, limit: neo4j.int(limit) };
+    const inScope = `($docIds IS NULL OR EXISTS { MATCH (c:Chunk {indexName: $indexName})-[:MENTIONS]->(e) WHERE c.documentId IN $docIds })`;
+
+    const exact = await queryGraph(indexName,
+        `MATCH (e:Entity {indexName: $indexName})
+         WHERE (toLower(e.name) = toLower($m) OR any(a IN coalesce(e.aliases, []) WHERE toLower(a) = toLower($m)))
+           AND ${inScope}
+         RETURN e.name AS name, e.type AS type, 100.0 AS score
+         LIMIT $limit`,
+        params);
+    const results = [...exact.records];
+
+    if (results.length < limit) {
+        let fuzzy;
+        try {
+            fuzzy = await queryGraph(indexName,
+                `CALL db.index.fulltext.queryNodes('${ENTITY_SEARCH_INDEX}', $q) YIELD node AS e, score
+                 WHERE e.indexName = $indexName AND ${inScope}
+                 RETURN e.name AS name, e.type AS type, score
+                 LIMIT $limit`,
+                { ...params, q: entitySearchQuery(m) });
+        } catch {
+            // Full-text index missing (older database): substring match.
+            fuzzy = await queryGraph(indexName,
+                `MATCH (e:Entity {indexName: $indexName})
+                 WHERE (toLower(e.name) CONTAINS toLower($m) OR any(a IN coalesce(e.aliases, []) WHERE toLower(a) CONTAINS toLower($m)))
+                   AND ${inScope}
+                 RETURN e.name AS name, e.type AS type, 1.0 AS score
+                 LIMIT $limit`,
+                params);
+        }
+        for (const r of fuzzy.records) {
+            if (!results.some((x) => x.name === r.name && x.type === r.type)) results.push(r);
+        }
+    }
+    return results.slice(0, limit);
+}
+
+/** Chunk passages by id (for relation evidence). */
+export async function getChunksByIds(indexName, ids) {
+    if (!driver || !ids?.length) return [];
+    const res = await queryGraph(indexName,
+        `MATCH (c:Chunk {indexName: $indexName}) WHERE c.id IN $ids
+         RETURN c.id AS id, c.documentId AS documentId, c.page AS page, c.pageEnd AS pageEnd, c.text AS text, c.index AS idx`,
+        { ids });
+    const order = new Map(ids.map((id, i) => [id, i]));
+    return res.records.sort((a, b) => order.get(a.id) - order.get(b.id));
 }
 
 export async function getGraphStats(indexName) {
@@ -285,26 +364,38 @@ export async function getGraphStats(indexName) {
 }
 // ---------- Batch helpers for faster graph building ----------
 
-export async function batchUpsertEntities(indexName, entities) {
-    if (!driver || !entities.length) return;
-    const seen = new Set();
-    const unique = [];
+function mergeEntityRows(entities) {
+    const byKey = new Map();
     for (const e of entities) {
         if (!e?.name || !e?.type) continue;
         const key = `${e.name}||${e.type}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        unique.push({ name: e.name, type: e.type, description: e.description || '' });
+        if (!byKey.has(key)) byKey.set(key, { name: e.name, type: e.type, description: '', aliases: [] });
+        const row = byKey.get(key);
+        if (!row.description && e.description) row.description = e.description;
+        for (const a of e.aliases || []) {
+            if (a && a !== e.name && !row.aliases.includes(a)) row.aliases.push(a);
+        }
     }
-    if (!unique.length) return;
+    return [...byKey.values()];
+}
+
+// Shared Cypher: merge alias lists without duplicates (no APOC needed) and
+// keep a flat aliasText for the full-text index.
+const ENTITY_UPSERT = `
+    UNWIND $rows AS row
+    MERGE (e:Entity {indexName: $indexName, name: row.name, type: row.type})
+    SET e.description = COALESCE(NULLIF(row.description, ''), e.description)
+    SET e.aliases = reduce(acc = [], a IN coalesce(e.aliases, []) + coalesce(row.aliases, []) |
+        CASE WHEN a IN acc OR a = e.name THEN acc ELSE acc + a END)
+    SET e.aliasText = reduce(t = '', a IN e.aliases | t + ' ' + a)`;
+
+export async function batchUpsertEntities(indexName, entities) {
+    if (!driver || !entities.length) return;
+    const rows = mergeEntityRows(entities);
+    if (!rows.length) return;
     const session = driver.session();
     try {
-        await session.run(
-            `UNWIND $rows AS row
-             MERGE (e:Entity {indexName: $indexName, name: row.name, type: row.type})
-             SET e.description = COALESCE(NULLIF(row.description, ''), e.description)`,
-            { indexName, rows: unique }
-        );
+        await session.run(ENTITY_UPSERT, { indexName, rows });
     } finally {
         await session.close();
     }
@@ -319,7 +410,7 @@ export async function batchLinkChunkEntities(indexName, links) {
         const key = `${l.chunkId}||${l.name}||${l.type}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        unique.push(l);
+        unique.push({ chunkId: l.chunkId, name: l.name, type: l.type });
     }
     if (!unique.length) return;
     const session = driver.session();
@@ -336,6 +427,10 @@ export async function batchLinkChunkEntities(indexName, links) {
     }
 }
 
+/**
+ * Write relations with their provenance: evidence quotes, source chunk ids and
+ * pages, so a relationship answer can cite every hop.
+ */
 export async function batchUpsertRelations(indexName, relations, documentId) {
     if (!driver || !relations.length) return;
     const seen = new Set();
@@ -345,33 +440,33 @@ export async function batchUpsertRelations(indexName, relations, documentId) {
         const key = `${r.from}||${r.fromType}||${r.to}||${r.toType}||${r.type}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        unique.push(r);
+        unique.push({
+            from: r.from, fromType: r.fromType, to: r.to, toType: r.toType, type: r.type,
+            evidence: r.evidence || (r.evidences || [])[0] || '',
+            evidences: r.evidences || (r.evidence ? [r.evidence] : []),
+            chunkIds: r.chunkIds || [],
+            pages: r.pages || [],
+            weight: r.weight || 1,
+        });
     }
     if (!unique.length) return;
     const session = driver.session();
     try {
-        const endpoints = [];
-        const epSeen = new Set();
-        for (const r of unique) {
-            for (const [name, type] of [[r.from, r.fromType], [r.to, r.toType]]) {
-                const key = `${name}||${type}`;
-                if (epSeen.has(key)) continue;
-                epSeen.add(key);
-                endpoints.push({ name, type, description: '' });
-            }
-        }
-        await session.run(
-            `UNWIND $rows AS row
-             MERGE (e:Entity {indexName: $indexName, name: row.name, type: row.type})
-             SET e.description = COALESCE(NULLIF(row.description, ''), e.description)`,
-            { indexName, rows: endpoints }
-        );
+        const endpoints = mergeEntityRows(unique.flatMap((r) => [
+            { name: r.from, type: r.fromType },
+            { name: r.to, type: r.toType },
+        ]));
+        await session.run(ENTITY_UPSERT, { indexName, rows: endpoints });
         await session.run(
             `UNWIND $rows AS row
              MATCH (a:Entity {indexName: $indexName, name: row.from, type: row.fromType})
              MATCH (b:Entity {indexName: $indexName, name: row.to, type: row.toType})
              MERGE (a)-[r:RELATES_TO {type: row.type, documentId: $documentId}]->(b)
-             SET r.evidence = row.evidence`,
+             SET r.evidence = row.evidence,
+                 r.evidences = row.evidences,
+                 r.chunkIds = row.chunkIds,
+                 r.pages = row.pages,
+                 r.weight = row.weight`,
             { indexName, rows: unique, documentId: documentId || '' }
         );
     } finally {

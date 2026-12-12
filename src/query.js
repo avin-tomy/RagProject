@@ -13,7 +13,7 @@ import {
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RETRY_BASE_DELAY_MS,
 } from './retry.js';
-import { createSearchTool, createGraphTool, createDocumentListTool, createCompareDocumentsTool, createPageContentTool, createExtractTablesTool, createCalculatorTool, createRelatedEntitiesTool } from './tools.js';
+import { createSearchTool, createGraphTool, createDocumentListTool, createCompareDocumentsTool, createPageContentTool, createExtractTablesTool, createCalculatorTool, createRelatedEntitiesTool, createExploreRelationshipTool } from './tools.js';
 import * as graph from './graph.js';
 import { parsePageNumber, isSimplePageQuestion } from './utils/documentMatcher.js';
 import { pageRange } from './utils/pageRange.js';
@@ -109,6 +109,9 @@ export function toolFoundContext(name, parsed) {
         case 'query_graph': return (parsed.records?.length ?? 0) > 0;
         case 'get_related_entities': return (parsed.relations?.length ?? 0) > 0 || Boolean(parsed.context);
         case 'compare_documents': return (parsed.sharedEntities?.length ?? 0) > 0;
+        case 'explore_relationship': return (parsed.connections || []).some((c) => c.found)
+            || Object.values(parsed.directRelations || {}).some((l) => l.length > 0)
+            || Boolean(parsed.context);
         default: return false;
     }
 }
@@ -219,6 +222,7 @@ export function createChatSession({
         agentTools.push(createGraphTool(indexName, { documents: docs }));
         agentTools.push(createCompareDocumentsTool(indexName, { documents: docs }));
         agentTools.push(createRelatedEntitiesTool(indexName, { documents: docs }));
+        agentTools.push(createExploreRelationshipTool(indexName, { documents: docs }));
     }
     const toolByName = Object.fromEntries(agentTools.map((t) => [t.name, t]));
     const agentModel = agentic && agentTools.length ? model.bindTools(agentTools) : null;
@@ -321,9 +325,19 @@ export function createChatSession({
         const graphAvailable = Boolean(toolByName.query_graph);
         const graphSection = graphAvailable
             ? `\nA knowledge graph of entities and relations extracted from the documents is available ` +
-              `(query_graph, get_related_entities, compare_documents). Use it to discover how things connect, ` +
-              `then confirm facts and page numbers with search_documents or get_page_content.\n`
+              `(explore_relationship, query_graph, get_related_entities, compare_documents). Use it to discover how ` +
+              `things connect, then confirm facts and page numbers in the source passages.\n`
             : '';
+        const relationshipSteps = graphAvailable
+            ? `   1. List every entity in the question, including implied ones ("its promoter", "the rating agency").
+   2. Call explore_relationship with all of them in one call. It resolves abbreviations/aliases and returns connecting chains, each entity's direct relations, and source passages.
+   3. Treat graph hops as leads, not proof: confirm each hop you use in the returned passages; if a hop has no passage, verify it with search_documents ("<A> <B>") or get_page_content on its page.
+   4. Fill gaps: for pairs with no connection, search each pair explicitly, and explore intermediate entities that appear in the direct relations (query_graph "neighbors" with hops 2-3, or "path").
+   5. Look for every kind of link the question allows: ownership/stakes, parent/subsidiary, promoter, lender/borrower, rating/rated-by, regulator, contracts, people and roles, causes/effects, dependencies, time order.`
+            : `   1. List every entity in the question, including implied ones.
+   2. Search for each entity's relationships separately, then search each pair together ("<A> <B>").
+   3. Read the full pages of passages that mention two of the entities; follow references to other pages.
+   4. Look for intermediate entities that connect them and search those too.`;
 
         const AGENTIC_SYSTEM_PROMPT = `You are an expert research assistant answering questions about the provided documentation.
 
@@ -344,9 +358,13 @@ B. Retrieval strategy
    - Specific page: get_page_content. Page numbers are the PDF's page order (1 = first page of the file); printed page labels may differ.
    - Tables/slabs/rates/thresholds: extract_tables on that page, then map each value to its row and column header.
    - Arithmetic (interest, EMI, growth, percentages, totals, differences): calculate. Never do mental math.
-   - Relationships/traversal/prerequisites/dependencies/how concepts connect: query_graph or get_related_entities (only if available).
+   - Relationships/traversal/prerequisites/dependencies/how things connect: follow section R below.
    - Cross-document overlap/common concepts: compare_documents (if available), plus search_documents per document.
    - If a passage references another page/section/table ("see page X", "as per section Y", "refer table Z"), fetch that target too.
+
+R. Relationship questions (how is X related to Y, chains of ownership/control/dependency, who/what connects them, indirect effects, "everything linked to X")
+${relationshipSteps}
+   6. Answer with the chain hop by hop, e.g. "A —owns 37.1% of→ B [Page 3] —whose debt is rated by→ C [Page 1]". Say which links are stated explicitly and which you inferred by combining facts, and state plainly if no connection is supported by the documents.
 
 C. Iterate before concluding
    - Do not declare "not enough information" until you have run at least 3 varied searches with different phrasing and fetched full pages of promising results.

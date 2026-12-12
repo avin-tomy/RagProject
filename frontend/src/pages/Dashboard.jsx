@@ -18,7 +18,8 @@ export default function Dashboard() {
   // In-flight browser uploads: { [tempId]: { name, progress } }
   const [uploads, setUploads] = useState({});
   const [uploadErrors, setUploadErrors] = useState([]);
-  const [buildGraph, setBuildGraph] = useState(false);
+  // On by default: the graph powers relationship questions.
+  const [buildGraph, setBuildGraph] = useState(true);
   const [selectedDocs, setSelectedDocs] = useState([]);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const tempCounter = useRef(0);
@@ -181,7 +182,7 @@ export default function Dashboard() {
                 Build knowledge graph
               </div>
               <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
-                Extracts entities & relationships for smarter answers. Slower indexing (~3-4 min for large PDFs).
+                Recommended. Extracts entities and relationships so questions about how things are connected can be answered. The PDF is searchable right away; the graph is built in the background (a few minutes for large PDFs).
               </div>
             </div>
           </label>

@@ -260,7 +260,9 @@ app.post('/api/pdfs', authMiddleware, checkUploadLimits, uploadSingle, async (re
             return res.status(429).json({ error: limitError });
         }
 
-        const buildGraph = req.body?.buildGraph === 'true' || req.body?.buildGraph === true;
+        // Graphs are built by default (relationship questions depend on them);
+        // the client can opt out with buildGraph=false.
+        const buildGraph = !(req.body?.buildGraph === 'false' || req.body?.buildGraph === false);
         const pdf = await Pdf.create({
             userId: user._id,
             originalName: req.file.originalname,

@@ -95,6 +95,18 @@ npm run test:syntax # syntax checks only
 - If a graph is requested and Neo4j is configured, entities and relations are extracted via LLM and stored in Neo4j as a separate queued job after the PDF is searchable. Extraction calls are limited server-wide (`GRAPH_CONCURRENCY`); failed batches are reported as a warning ("Build Graph" retries). New graphs are refused when Neo4j nears `GRAPH_MAX_NODES` / `GRAPH_MAX_RELATIONSHIPS`.
 - The original PDF is deleted from disk after successful indexing; failed uploads keep it for "Retry" (`FAILED_UPLOAD_RETENTION_DAYS`).
 
+## Relationship questions
+
+The app is tuned for questions about how things are connected (ownership and control chains, who links X and Y, dependencies, indirect effects):
+
+- **Knowledge graph on by default** for every upload (opt out per upload in the UI). The PDF is searchable immediately; the graph is built in the background.
+- **Alias resolution**: abbreviations defined in the document ("Repco Home Finance Limited (RHFL)"), aliases reported by the extraction model, and acronym matching merge "RHFL" and "Repco Home Finance Limited" into one node, so chains do not break. Names already in the graph from other documents are reused, which links documents together.
+- **Provenance on every relation**: evidence quotes, source chunks and page numbers, so each hop of an answer can be cited.
+- **Entity linking** from the question via a Neo4j full-text index over names and aliases (exact, alias and fuzzy matches).
+- **Agent playbook** for relationship questions: explore all entities at once, confirm each hop in its source passage, search for missing links, and answer hop by hop, separating stated links from inferred ones.
+
+Rebuild graphs of PDFs indexed before this version ("Build Graph") to get aliases and page citations on relations.
+
 ## Multiple PDFs and users
 
 - Select or drop up to 10 PDFs at once; each is uploaded separately and shown with its own progress.
@@ -135,6 +147,7 @@ Chunk arrays stored inside old `Pdf` documents are moved to the `chunks` collect
 | `get_page_content` | Full text of a page, in reading order, labelled by page and document |
 | `extract_tables` | Table rows from a page (columns separated by ` \| `) |
 | `calculate` | Safe math evaluation (`^`/`**` powers, `12%` percentages, thousands separators) |
+| `explore_relationship` | One call for relationship questions: links every entity in the question to the graph (names, aliases, abbreviations, fuzzy), returns multi-hop connecting chains with relation labels, evidence and page citations, each entity's direct relations, and the source passages. Falls back to connections through shared passages when no explicit relation chain exists |
 | `query_graph` | Fixed, read-only graph operations: `neighbors`, `path`, `list_entities`, `entity_types`, `relation_types` (no model-written Cypher; always scoped to the user and selected documents) |
 | `get_related_entities` | Relations around an entity plus the passages that mention it |
 | `list_documents` | List the documents in scope |

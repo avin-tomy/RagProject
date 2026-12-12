@@ -202,6 +202,8 @@ test('graph canonicalization merges case and type variants', () => {
         ],
         [{ name: 'RHFL', type: 'Organization' }]
     );
-    assert.deepEqual(canon('INTEREST RATE'), { name: 'Interest Rate', type: 'Concept' });
-    assert.deepEqual(canon('rhfl'), { name: 'RHFL', type: 'Organization' });
+    const ir = canon('INTEREST RATE');
+    assert.deepEqual({ name: ir.name, type: ir.type }, { name: 'Interest Rate', type: 'Concept' });
+    const rhfl = canon('rhfl');
+    assert.deepEqual({ name: rhfl.name, type: rhfl.type }, { name: 'RHFL', type: 'Organization' });
 });

@@ -335,9 +335,15 @@ export function createExtractTablesTool(vectorStore, { documentFilter = null, do
 // READ transaction with a timeout. Free-form Cypher could read other users'
 // data (no tenant isolation in a shared Neo4j database) and small models
 // frequently generated invalid queries.
+//
+// Entity names in questions are linked to graph nodes by exact name/alias and
+// fuzzy full-text search (graph.linkEntities), so "RHFL", "Repco Home
+// Finance" and "Repco Home Finance Limited" reach the same node.
 // ---------------------------------------------------------------------------
 
-const TRIPLE = `{from: startNode(r).name, relation: r.type, to: endNode(r).name, evidence: r.evidence}`;
+const TRIPLE = `{from: startNode(r).name, relation: r.type, to: endNode(r).name, evidence: r.evidence, pages: r.pages, chunkIds: r.chunkIds, documentId: r.documentId}`;
+
+const REL_FILTER = `($docIds IS NULL OR r.documentId IN $docIds) AND ($relationType IS NULL OR r.type = $relationType)`;
 
 const GRAPH_OPERATIONS = {
     entity_types: `
@@ -353,30 +359,43 @@ const GRAPH_OPERATIONS = {
     list_entities: `
         MATCH (e:Entity {indexName:$indexName})
         WHERE ($type IS NULL OR toLower(e.type) = toLower($type))
-          AND ($entity IS NULL OR toLower(e.name) CONTAINS toLower($entity))
+          AND ($entity IS NULL OR toLower(e.name) CONTAINS toLower($entity)
+               OR any(a IN coalesce(e.aliases, []) WHERE toLower(a) CONTAINS toLower($entity)))
         OPTIONAL MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e)
         WHERE $docIds IS NULL OR c.documentId IN $docIds
         WITH e, collect(DISTINCT c.page) AS pages
         WHERE $docIds IS NULL OR size(pages) > 0
-        RETURN e.name AS name, e.type AS type, e.description AS description, pages[0..10] AS pages
+        RETURN e.name AS name, e.type AS type, e.aliases AS aliases, e.description AS description, pages[0..10] AS pages
         ORDER BY size(pages) DESC, name LIMIT $limit`,
     neighbors: (hops) => `
-        MATCH (a:Entity {indexName:$indexName})
-        WHERE toLower(a.name) CONTAINS toLower($entity)
-        WITH a LIMIT 5
+        MATCH (a:Entity {indexName:$indexName}) WHERE a.name IN $names
         MATCH (a)-[rels:RELATES_TO*1..${hops}]-(b:Entity {indexName:$indexName})
-        WHERE all(r IN rels WHERE ($docIds IS NULL OR r.documentId IN $docIds)
-                              AND ($relationType IS NULL OR r.type = $relationType))
+        WHERE all(r IN rels WHERE ${REL_FILTER})
         RETURN DISTINCT [r IN rels | ${TRIPLE}] AS triples
         LIMIT $limit`,
-    path: `
-        MATCH (a:Entity {indexName:$indexName}) WHERE toLower(a.name) CONTAINS toLower($entity)
-        MATCH (b:Entity {indexName:$indexName}) WHERE toLower(b.name) CONTAINS toLower($target) AND a <> b
-        WITH a, b LIMIT 25
-        MATCH p = shortestPath((a)-[:RELATES_TO*..4]-(b))
+    path: (hops) => `
+        MATCH (a:Entity {indexName:$indexName}) WHERE a.name IN $names
+        MATCH (b:Entity {indexName:$indexName}) WHERE b.name IN $targets AND a <> b
+        MATCH p = allShortestPaths((a)-[:RELATES_TO*..${hops}]-(b))
         WHERE all(r IN relationships(p) WHERE $docIds IS NULL OR r.documentId IN $docIds)
         RETURN [r IN relationships(p) | ${TRIPLE}] AS triples, length(p) AS hops
         ORDER BY hops LIMIT $limit`,
+    // Fallback when no explicit relation chain exists: entities that appear in
+    // the same passage are connected through that passage (Entity <-MENTIONS-
+    // Chunk -MENTIONS-> Entity), possibly combined with explicit relations.
+    coMentionPath: (maxRels) => `
+        MATCH (a:Entity {indexName:$indexName}) WHERE a.name IN $names
+        MATCH (b:Entity {indexName:$indexName}) WHERE b.name IN $targets AND a <> b
+        MATCH p = shortestPath((a)-[:RELATES_TO|MENTIONS*..${maxRels}]-(b))
+        WHERE all(n IN nodes(p) WHERE NOT n:Chunk OR $docIds IS NULL OR n.documentId IN $docIds)
+          AND all(r IN relationships(p) WHERE type(r) = 'MENTIONS' OR $docIds IS NULL OR r.documentId IN $docIds)
+        RETURN [n IN nodes(p) | CASE WHEN n:Chunk
+                    THEN {chunk: n.id, page: n.page, pageEnd: n.pageEnd, documentId: n.documentId}
+                    ELSE {entity: n.name} END] AS nodes,
+               [r IN relationships(p) | {kind: type(r), relation: r.type, start: startNode(r).name, end: endNode(r).name,
+                    evidence: r.evidence, pages: r.pages, chunkIds: r.chunkIds, documentId: r.documentId}] AS rels,
+               length(p) AS length
+        ORDER BY length LIMIT $limit`,
 };
 
 function graphDocIds(documents) {
@@ -384,40 +403,108 @@ function graphDocIds(documents) {
     return ids.length ? ids : null;
 }
 
-export function createGraphTool(indexName, { documents = [] } = {}) {
+function normalizeRelationType(relationType) {
+    return relationType?.trim() ? relationType.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_') : null;
+}
+
+/** Convert a mixed RELATES_TO / MENTIONS path into hops. */
+export function pathToHops(nodes = [], rels = []) {
+    const hops = [];
+    for (let i = 0; i < rels.length; i++) {
+        const r = rels[i];
+        if (r.kind === 'RELATES_TO') {
+            hops.push({
+                from: r.start, relation: r.relation, to: r.end, evidence: r.evidence,
+                pages: r.pages || [], chunkIds: r.chunkIds || [], documentId: r.documentId,
+            });
+        } else if (r.kind === 'MENTIONS') {
+            const left = nodes[i];
+            const chunk = nodes[i + 1];
+            const right = nodes[i + 2];
+            if (left?.entity && chunk?.chunk && right?.entity) {
+                hops.push({
+                    from: left.entity, relation: 'MENTIONED_TOGETHER', to: right.entity,
+                    pages: [chunk.page, chunk.pageEnd].filter((p) => typeof p === 'number'),
+                    chunkIds: [chunk.chunk], documentId: chunk.documentId, inferred: true,
+                });
+                i++; // the second MENTIONS edge of the pair
+            }
+        }
+    }
+    return hops;
+}
+
+/** One readable line per hop, with its citation. */
+export function formatHop(h, documents = []) {
+    const pages = [...new Set((h.pages || []).filter((p) => typeof p === 'number'))];
+    const src = h.documentId ? sourceName({ documentId: h.documentId }, documents) : null;
+    const cite = pages.length
+        ? ` [Page ${pages.join(', ')}${src ? ` | ${src}` : ''}]`
+        : (src ? ` [${src}]` : '');
+    const rel = h.inferred ? 'is mentioned together with' : `—${h.relation}→`;
+    const evidence = h.evidence ? ` — "${String(h.evidence).slice(0, 240)}"` : '';
+    return `${h.from} ${rel} ${h.to}${cite}${evidence}`;
+}
+
+async function chunkPassages(graphClient, indexName, chunkIds, documents, limit) {
+    const ids = [...new Set(chunkIds.filter(Boolean))].slice(0, limit);
+    if (!ids.length) return [];
+    const rows = await graphClient.getChunksByIds(indexName, ids);
+    return rows.map((c) => ({
+        source: sourceName({ documentId: c.documentId }, documents),
+        page: c.page,
+        pageEnd: c.pageEnd ?? undefined,
+        text: c.text,
+    }));
+}
+
+export function createGraphTool(indexName, { documents = [], graphClient = graph } = {}) {
     return tool(
         async ({ operation, entity, target, type, relationType, hops, limit }) => {
-            if (!graph.getDriver()) {
+            if (!graphClient.getDriver()) {
                 return JSON.stringify({ error: 'Graph database not configured' });
             }
+            const docIds = graphDocIds(documents);
             const lim = Math.min(Math.max(Number(limit) || 25, 1), 100);
             const params = {
-                docIds: graphDocIds(documents),
+                docIds,
                 entity: entity?.trim() || null,
                 target: target?.trim() || null,
                 type: type?.trim() || null,
-                relationType: relationType?.trim() ? relationType.trim().toUpperCase().replace(/\s+/g, '_') : null,
+                relationType: normalizeRelationType(relationType),
                 limit: neo4j.int(lim),
             };
 
             let cypher;
-            if (operation === 'neighbors') {
-                if (!params.entity) return JSON.stringify({ error: '"entity" is required for neighbors' });
-                const h = Math.min(Math.max(Number(hops) || 1, 1), 3);
-                cypher = GRAPH_OPERATIONS.neighbors(h);
-            } else if (operation === 'path') {
-                if (!params.entity || !params.target) {
-                    return JSON.stringify({ error: '"entity" and "target" are required for path' });
+            if (operation === 'neighbors' || operation === 'path') {
+                if (!params.entity) return JSON.stringify({ error: `"entity" is required for ${operation}` });
+                params.names = (await graphClient.linkEntities(indexName, params.entity, { documentIds: docIds })).map((e) => e.name);
+                if (!params.names.length) {
+                    return JSON.stringify({ operation, records: [], count: 0, message: `No entity matching "${params.entity}" in the knowledge graph. Try another name, or use search_documents.` });
                 }
-                cypher = GRAPH_OPERATIONS.path;
+                if (operation === 'path') {
+                    if (!params.target) return JSON.stringify({ error: '"entity" and "target" are required for path' });
+                    params.targets = (await graphClient.linkEntities(indexName, params.target, { documentIds: docIds })).map((e) => e.name);
+                    if (!params.targets.length) {
+                        return JSON.stringify({ operation, records: [], count: 0, message: `No entity matching "${params.target}" in the knowledge graph.` });
+                    }
+                    cypher = GRAPH_OPERATIONS.path(Math.min(Math.max(Number(hops) || 4, 1), 5));
+                } else {
+                    cypher = GRAPH_OPERATIONS.neighbors(Math.min(Math.max(Number(hops) || 1, 1), 3));
+                }
             } else {
                 cypher = GRAPH_OPERATIONS[operation];
             }
-            if (!cypher) return JSON.stringify({ error: `Unknown operation "${operation}"` });
+            if (typeof cypher !== 'string') return JSON.stringify({ error: `Unknown operation "${operation}"` });
 
             console.log(`Querying graph: ${operation}`, params.entity ?? '', params.target ?? '');
-            const res = await graph.queryGraph(indexName, cypher, params);
-            return JSON.stringify({ operation, ...res });
+            const res = await graphClient.queryGraph(indexName, cypher, params);
+            const out = { operation, ...res };
+            if (operation === 'neighbors' || operation === 'path') {
+                out.matched = { entity: params.names, target: params.targets };
+                out.summary = (res.records || []).map((r) => r.triples.map((h) => formatHop(h, documents)).join('\n  then '));
+            }
+            return JSON.stringify(out);
         },
         {
             name: 'query_graph',
@@ -425,30 +512,138 @@ export function createGraphTool(indexName, { documents = [] } = {}) {
                 'Query the knowledge graph (entities and relations extracted from the documents). ' +
                 'Operations: ' +
                 '"neighbors" (entity, optional relationType, hops 1-3): relations around an entity, including multi-hop chains; ' +
-                '"path" (entity, target): how two entities are connected; ' +
+                '"path" (entity, target, hops up to 5): explicit relation chains between two entities; ' +
                 '"list_entities" (optional type, optional entity name filter): entities with the pages that mention them; ' +
                 '"entity_types" / "relation_types": what kinds of entities and relations exist. ' +
-                'Entity names match case-insensitively by substring. Verify important facts with search_documents.',
+                'For questions about how several entities are connected, prefer explore_relationship. ' +
+                'Entity names match by name, alias or abbreviation (fuzzy).',
             schema: z.object({
                 operation: z.enum(['neighbors', 'path', 'list_entities', 'entity_types', 'relation_types']),
-                entity: z.string().optional().describe('Entity name (or part of it)'),
-                target: z.string().optional().describe('Second entity name, for "path"'),
+                entity: z.string().optional().describe('Entity name, alias or abbreviation'),
+                target: z.string().optional().describe('Second entity, for "path"'),
                 type: z.string().optional().describe('Entity type filter, for "list_entities"'),
-                relationType: z.string().optional().describe('Relation label filter, e.g. USES, PREREQUISITE'),
-                hops: z.number().int().min(1).max(3).optional().describe('Traversal depth for "neighbors" (default 1)'),
+                relationType: z.string().optional().describe('Relation label filter, e.g. OWNS_STAKE_IN, RATED_BY'),
+                hops: z.number().int().min(1).max(5).optional().describe('Traversal depth (neighbors default 1, path default 4)'),
                 limit: z.number().int().min(1).max(100).optional().describe('Max rows (default 25)'),
             }),
         }
     );
 }
 
-export function createCompareDocumentsTool(indexName, { documents = [] } = {}) {
+/**
+ * One call for relationship questions: link every entity in the question to
+ * the graph, find connecting chains between each pair (explicit relations
+ * first, then connections through shared passages), list each entity's
+ * direct relations, and return the source passages for citation.
+ */
+export function createExploreRelationshipTool(indexName, { documents = [], graphClient = graph } = {}) {
+    return tool(
+        async ({ entities, relationType, hops }) => {
+            if (!graphClient.getDriver()) {
+                return JSON.stringify({ error: 'Graph database not configured' });
+            }
+            const mentions = [...new Set((entities || []).map((e) => String(e || '').trim()).filter(Boolean))].slice(0, 5);
+            if (mentions.length === 0) return JSON.stringify({ error: 'Pass at least one entity name' });
+
+            const docIds = graphDocIds(documents);
+            const maxHops = Math.min(Math.max(Number(hops) || 4, 1), 5);
+            const relType = normalizeRelationType(relationType);
+            const base = { docIds, relationType: relType };
+            console.log('Exploring relationships between:', mentions.join(' | '));
+
+            // 1. Entity linking.
+            const linked = [];
+            const unmatched = [];
+            for (const m of mentions) {
+                const matches = await graphClient.linkEntities(indexName, m, { documentIds: docIds, limit: 2 });
+                if (matches.length) linked.push({ mention: m, names: matches.map((x) => x.name) });
+                else unmatched.push(m);
+            }
+
+            // 2. Connections between every pair of linked entities.
+            const connections = [];
+            const evidenceChunks = [];
+            for (let i = 0; i < linked.length; i++) {
+                for (let j = i + 1; j < linked.length; j++) {
+                    const a = linked[i];
+                    const b = linked[j];
+                    const params = { ...base, names: a.names, targets: b.names, limit: neo4j.int(3) };
+                    let paths = (await graphClient.queryGraph(indexName, GRAPH_OPERATIONS.path(maxHops), params)).records
+                        .map((r) => ({ hops: r.triples, inferred: false }));
+                    if (paths.length === 0) {
+                        paths = (await graphClient.queryGraph(indexName, GRAPH_OPERATIONS.coMentionPath(maxHops * 2), { ...params, limit: neo4j.int(2) })).records
+                            .map((r) => ({ hops: pathToHops(r.nodes, r.rels), inferred: true }))
+                            .filter((p) => p.hops.length);
+                    }
+                    for (const p of paths) for (const h of p.hops) evidenceChunks.push(...(h.chunkIds || []));
+                    connections.push({
+                        between: [a.mention, b.mention],
+                        found: paths.length > 0,
+                        paths: paths.map((p) => ({
+                            hops: p.hops.length,
+                            throughSharedPassages: p.hops.some((h) => h.inferred),
+                            chain: p.hops.map((h) => formatHop(h, documents)),
+                        })),
+                    });
+                }
+            }
+
+            // 3. Direct relations of each entity (two levels when only one entity was asked about).
+            const neighbors = {};
+            for (const l of linked) {
+                const depth = linked.length === 1 ? 2 : 1;
+                const res = await graphClient.queryGraph(indexName, GRAPH_OPERATIONS.neighbors(depth),
+                    { ...base, names: l.names, limit: neo4j.int(linked.length === 1 ? 30 : 12) });
+                const lines = [];
+                for (const r of res.records) {
+                    lines.push(r.triples.map((h) => formatHop(h, documents)).join('\n    then '));
+                    for (const h of r.triples) evidenceChunks.push(...(h.chunkIds || []).slice(0, 1));
+                }
+                neighbors[l.mention] = lines;
+            }
+
+            // 4. Source passages for the hops (path evidence first).
+            const passages = await chunkPassages(graphClient, indexName, evidenceChunks, documents, 8);
+
+            const anyConnection = connections.some((c) => c.found);
+            const anyNeighbor = Object.values(neighbors).some((l) => l.length);
+            return JSON.stringify({
+                linkedEntities: linked.map((l) => ({ mention: l.mention, matchedAs: l.names })),
+                unmatched,
+                connections,
+                directRelations: neighbors,
+                context: passages.length ? formatHits(passages) : '',
+                count: connections.filter((c) => c.found).length + passages.length,
+                note: (anyConnection || anyNeighbor)
+                    ? 'Graph relations are extracted automatically: confirm important hops in the passages (or with search_documents) and cite their pages. Links "mentioned together" only mean the entities share a passage.'
+                    : 'No graph connections found. Search the documents for each pair of entities instead.',
+            });
+        },
+        {
+            name: 'explore_relationship',
+            description:
+                'Use FIRST for relationship questions: how entities are connected, chains of ownership/control/dependency, ' +
+                'who or what links X and Y, indirect effects, or everything related to an entity. ' +
+                'Pass every entity named in the question (2-5 for connections, 1 to explore one entity). ' +
+                'Returns: which graph entities each name matched (abbreviations and aliases resolve automatically), ' +
+                'multi-hop connecting chains between each pair with relation labels, evidence and page citations, ' +
+                'each entity\'s direct relations, and the source passages.',
+            schema: z.object({
+                entities: z.array(z.string()).min(1).max(5).describe('Entity names from the question, e.g. ["Repco Bank", "ICRA", "commercial paper"]'),
+                relationType: z.string().optional().describe('Only follow this relation label (e.g. OWNS_STAKE_IN)'),
+                hops: z.number().int().min(1).max(5).optional().describe('Maximum chain length between two entities (default 4)'),
+            }),
+        }
+    );
+}
+
+export function createCompareDocumentsTool(indexName, { documents = [], graphClient = graph } = {}) {
     return tool(
         async () => {
-            if (!graph.getDriver()) return JSON.stringify({ error: 'Graph not configured' });
+            if (!graphClient.getDriver()) return JSON.stringify({ error: 'Graph not configured' });
             const docIds = graphDocIds(documents);
-            const docs = await graph.listDocuments(indexName, docIds);
-            const shared = await graph.findSharedEntities(indexName, docIds);
+            const docs = await graphClient.listDocuments(indexName, docIds);
+            const shared = await graphClient.findSharedEntities(indexName, docIds);
             const nameFor = (id) => (documents || []).find((d) => String(d.documentId) === String(id))?.name ?? id;
             const lines = [];
             lines.push(`Documents in the knowledge graph (${docs.length}):`);
@@ -474,43 +669,43 @@ export function createCompareDocumentsTool(indexName, { documents = [] } = {}) {
             description:
                 'Find entities/concepts shared across the available documents (from the knowledge graph). ' +
                 'Use for "Are these documents related?", "What do they have in common?" or "Which concepts appear in several documents?". ' +
-                'For comparing specific facts, also search each document with search_documents.',
+                'Then use explore_relationship on shared entities to see how they connect, and search_documents to compare facts.',
             schema: z.object({}),
         }
     );
 }
 
-export function createRelatedEntitiesTool(indexName, { documents = [] } = {}) {
+export function createRelatedEntitiesTool(indexName, { documents = [], graphClient = graph } = {}) {
     return tool(
         async ({ entity, relationType }) => {
-            if (!graph.getDriver()) {
+            if (!graphClient.getDriver()) {
                 return JSON.stringify({ error: 'Graph database not configured' });
             }
             const name = (entity || '').trim();
             if (!name) {
                 return JSON.stringify({ error: 'entity is required' });
             }
-            const params = {
-                entity: name,
-                relType: relationType?.trim() ? relationType.trim().toUpperCase().replace(/\s+/g, '_') : null,
-                docIds: graphDocIds(documents),
-            };
-            console.log('Querying related entities for:', name);
-            const relRes = await graph.queryGraph(indexName,
+            const docIds = graphDocIds(documents);
+            const names = (await graphClient.linkEntities(indexName, name, { documentIds: docIds })).map((e) => e.name);
+            if (!names.length) {
+                return JSON.stringify({ entity: name, relations: [], context: '', count: 0, message: `No entity matching "${name}" in the knowledge graph.` });
+            }
+            const params = { names, relationType: normalizeRelationType(relationType), docIds };
+            console.log('Querying related entities for:', names.join(', '));
+            const relRes = await graphClient.queryGraph(indexName,
                 `MATCH (a:Entity {indexName:$indexName})-[r:RELATES_TO]-(b:Entity {indexName:$indexName})
-                 WHERE toLower(a.name) CONTAINS toLower($entity)
-                   AND ($relType IS NULL OR r.type = $relType)
-                   AND ($docIds IS NULL OR r.documentId IN $docIds)
-                 RETURN DISTINCT startNode(r).name AS from, r.type AS relation, endNode(r).name AS to, r.evidence AS evidence
+                 WHERE a.name IN $names AND ${REL_FILTER}
+                 RETURN DISTINCT ${TRIPLE} AS hop, coalesce(r.weight, 1) AS weight
+                 ORDER BY weight DESC
                  LIMIT 50`,
                 params);
-            const chunkRes = await graph.queryGraph(indexName,
+            const chunkRes = await graphClient.queryGraph(indexName,
                 `MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e:Entity {indexName:$indexName})
-                 WHERE toLower(e.name) CONTAINS toLower($entity)
+                 WHERE e.name IN $names
                    AND ($docIds IS NULL OR c.documentId IN $docIds)
                  RETURN DISTINCT c.documentId AS documentId, c.page AS page, c.pageEnd AS pageEnd, c.text AS text, c.index AS idx
                  ORDER BY documentId, idx
-                 LIMIT 20`,
+                 LIMIT 12`,
                 params);
             const chunks = (chunkRes.records || []).map((c) => ({
                 source: sourceName({ documentId: c.documentId }, documents),
@@ -518,21 +713,20 @@ export function createRelatedEntitiesTool(indexName, { documents = [] } = {}) {
                 pageEnd: c.pageEnd ?? undefined,
                 text: c.text,
             }));
-            const relations = relRes.records || [];
+            const hops = (relRes.records || []).map((r) => r.hop);
             return JSON.stringify({
                 entity: name,
-                relations,
+                matchedAs: names,
+                relations: hops.map((h) => formatHop(h, documents)),
                 context: chunks.length ? formatHits(chunks) : '',
-                count: relations.length + chunks.length,
+                count: hops.length + chunks.length,
             });
         },
         {
             name: 'get_related_entities',
             description:
-                'Find entities related to a given entity/concept (incoming and outgoing relations, with evidence) ' +
-                'plus the source passages that mention it, labelled with page and document. ' +
-                'Use for relationship questions ("what connects to X", "prerequisites of X", "what depends on X"). ' +
-                'Optionally filter by relationType.',
+                'Everything directly related to one entity (incoming and outgoing relations, with evidence and page citations) ' +
+                'plus the passages that mention it. Names match by alias/abbreviation. Optionally filter by relationType.',
             schema: z.object({
                 entity: z.string().describe('The entity or concept name to explore'),
                 relationType: z.string().optional().describe('Optional relation type filter (e.g. PREREQUISITE, USES)'),

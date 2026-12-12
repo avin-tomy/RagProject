@@ -1,6 +1,13 @@
 import { createExtractionModel } from './config.js';
 import { extractEntitiesBatch } from './entityExtractor.js';
 import * as graph from './graph.js';
+import { buildAliasResolver, findAbbreviationDefinitions } from './graphAliases.js';
+
+// Evidence kept per relation (quotes, source chunks).
+const MAX_EVIDENCE_PER_RELATION = 5;
+const MAX_CHUNKS_PER_RELATION = 10;
+// Abbreviation definitions passed to the extraction model as a glossary.
+const MAX_GLOSSARY_ENTRIES = 40;
 
 // Upper bound on characters sent per passage. Chunks are ~1600 characters, so
 // in practice the whole chunk is read (previously only the first 1000 were).
@@ -16,55 +23,46 @@ export function canonicalRelation(type) {
     return String(type || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'RELATED_TO';
 }
 
-function cleanName(name) {
-    return String(name || '').replace(/\s+/g, ' ').trim();
-}
-
-function nameKey(name) {
-    return cleanName(name).toLowerCase();
+/**
+ * Decide one display name, type and alias list per entity, so "Interest Rate"
+ * (Concept), "interest rate" (concept), "Repco Home Finance Limited" and
+ * "RHFL" do not become disconnected nodes. Names already present in the graph
+ * (from other documents) win, which links documents together.
+ *
+ * @param {Array<{name: string, type?: string, aliases?: string[]}>} mentions
+ * @param {Array<{name: string, type?: string, aliases?: string[]}>} existing
+ * @param {{ definitions?: Array<{ full: string, short: string }> }} [options]
+ * @returns {(name: string) => { name: string, type: string, aliases: string[] }}
+ */
+export function buildEntityCanonicalizer(mentions, existing = [], { definitions = [] } = {}) {
+    return buildAliasResolver(mentions, { existing, definitions, canonicalType });
 }
 
 /**
- * Decide one display name and one type per entity, so "Interest Rate"
- * (Concept), "interest rate" (concept) and "Interest rate" (Term) become a
- * single node instead of three disconnected ones. Names already present in the
- * graph (from other documents) win, which links documents together.
- *
- * @param {Array<{name: string, type: string}>} mentions
- * @param {Array<{name: string, type: string}>} existing
- * @returns {(name: string) => { name: string, type: string }}
+ * Merge relations that connect the same two entities with the same label,
+ * keeping their evidence, source chunks and pages (for citations).
  */
-export function buildEntityCanonicalizer(mentions, existing = []) {
-    const existingByKey = new Map();
-    for (const e of existing) {
-        const k = nameKey(e.name);
-        if (k && !existingByKey.has(k)) existingByKey.set(k, { name: e.name, type: e.type });
-    }
-
-    const stats = new Map();
-    for (const m of mentions) {
-        const k = nameKey(m.name);
-        if (!k) continue;
-        if (!stats.has(k)) stats.set(k, { names: new Map(), types: new Map() });
-        const s = stats.get(k);
-        const n = cleanName(m.name);
-        s.names.set(n, (s.names.get(n) || 0) + 1);
-        if (m.type && canonicalType(m.type) !== 'Entity') {
-            const t = canonicalType(m.type);
-            s.types.set(t, (s.types.get(t) || 0) + 1);
+export function aggregateRelations(relations) {
+    const byKey = new Map();
+    for (const r of relations) {
+        const key = `${r.from}||${r.fromType}||${r.to}||${r.toType}||${r.type}`;
+        if (!byKey.has(key)) {
+            byKey.set(key, { from: r.from, fromType: r.fromType, to: r.to, toType: r.toType, type: r.type, evidences: [], chunkIds: [], pages: [] });
+        }
+        const agg = byKey.get(key);
+        const ev = String(r.evidence || '').trim();
+        if (ev && !agg.evidences.includes(ev) && agg.evidences.length < MAX_EVIDENCE_PER_RELATION) agg.evidences.push(ev);
+        if (r.chunkId && !agg.chunkIds.includes(r.chunkId) && agg.chunkIds.length < MAX_CHUNKS_PER_RELATION) agg.chunkIds.push(r.chunkId);
+        for (const p of [r.page, r.pageEnd]) {
+            if (typeof p === 'number' && !agg.pages.includes(p)) agg.pages.push(p);
         }
     }
-
-    const mostCommon = (map, fallback) => [...map.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? fallback;
-    const resolved = new Map();
-    for (const [k, s] of stats) {
-        resolved.set(k, existingByKey.get(k) ?? {
-            name: mostCommon(s.names, k),
-            type: mostCommon(s.types, 'Entity'),
-        });
-    }
-
-    return (name) => resolved.get(nameKey(name)) ?? existingByKey.get(nameKey(name)) ?? { name: cleanName(name), type: 'Entity' };
+    return [...byKey.values()].map((r) => ({
+        ...r,
+        evidence: r.evidences[0] || '',
+        pages: r.pages.sort((a, b) => a - b),
+        weight: r.chunkIds.length || 1,
+    }));
 }
 
 /**
@@ -118,6 +116,14 @@ export async function buildKnowledgeGraph({ indexName, docName, documentId, chun
         batches.push(candidates.slice(i, i + BS));
     }
 
+    // Abbreviations defined anywhere in the document ("Full Name (ABBR)") are
+    // given to the extraction model so every passage uses the same full name,
+    // even passages that only use the abbreviation.
+    const definitions = findAbbreviationDefinitions(graphChunks.map((c) => c.text).join('\n'));
+    const glossary = definitions.slice(0, MAX_GLOSSARY_ENTRIES)
+        .map((d) => `${d.short} = ${d.full}`)
+        .join('; ');
+
     const extractionModel = createExtractionModel();
     let cursor = 0;
     let doneCount = 0;
@@ -129,18 +135,21 @@ export async function buildKnowledgeGraph({ indexName, docName, documentId, chun
             const prompt = `You are an information extraction engine. Given ${batch.length} passages, extract entities and relations from EACH passage.
 
 Return a JSON object with this shape:
-{ "passages": [ { "entities": [{"name":"...","type":"...","description":"..."}], "relations": [{"from":"...","fromType":"...","to":"...","toType":"...","type":"RELATION_LABEL","evidence":"..."}] } ] }
+{ "passages": [ { "entities": [{"name":"...","type":"...","description":"...","aliases":["..."]}], "relations": [{"from":"...","fromType":"...","to":"...","toType":"...","type":"RELATION_LABEL","evidence":"..."}] } ] }
 
 The "passages" array must have exactly ${batch.length} objects, one per passage, in order.
 
 Rules:
 - Entity types are short nouns (Organization, Person, Concept, Product, Metric, Amount, Date, Location, Regulation, Event, etc.).
-- Relation types are uppercase labels (DEFINES, USES, PREREQUISITE, HAS_RATING, OWNS, PART_OF, etc.).
-- Extract at most 12 entities and 12 relations per passage: the most important ones.
+- Relation types are specific uppercase verbs (SUBSIDIARY_OF, OWNS_STAKE_IN, PROMOTED_BY, RATED_BY, HAS_RATING, REGULATED_BY, FUNDED_BY, BORROWS_FROM, PARTNER_OF, EMPLOYED_BY, LOCATED_IN, PART_OF, DEPENDS_ON, CAUSES, REQUIRES, DEFINES, USES, etc.). Avoid vague labels like RELATED_TO.
+- "from" is the subject and "to" is the object: "Repco Bank holds 37% of RHFL" => from "Repco Bank", type OWNS_STAKE_IN, to "Repco Home Finance Limited".
+- Capture relations between entities even when they are expressed across sentences of the same passage, and relations that link an entity to its owners, parents, regulators, counterparties, dependencies, causes and effects.
+- Extract at most 15 entities and 15 relations per passage: the most important ones.
 - Include numeric values, dates, thresholds, limits, and identifiers as entities only when they are central to a relation; skip incidental numbers.
 - Every relation's "from" and "to" must also appear in that passage's "entities".
 - Only extract entities actually present. Do not invent.
-- Use the most complete common name for an entity (e.g. the full company name rather than a pronoun) and spell it the same way every time.
+- Use the most complete name for an entity as "name" (the full company name, not an abbreviation or pronoun) and spell it the same way every time. Put abbreviations and other names used for it in "aliases".${glossary ? `
+- Known abbreviations in this document (use the full name as "name"): ${glossary}` : ''}
 - "evidence" is a short quote or paraphrase from the passage that supports the relation.
 - Empty passage => {"entities":[],"relations":[]}.
 - Return valid JSON only (no markdown fences, no commentary).
@@ -180,11 +189,16 @@ ${passages}`;
     // Canonicalize names/types across the whole document and against entities
     // already in the graph from other documents.
     const mentions = extracted.flatMap((x) => [
-        ...x.entities.map((e) => ({ name: e.name, type: e.type })),
+        ...x.entities.map((e) => ({
+            name: e.name,
+            type: e.type,
+            aliases: Array.isArray(e.aliases) ? e.aliases.filter((a) => typeof a === 'string') : [],
+        })),
         ...x.relations.flatMap((rel) => [{ name: rel.from, type: rel.fromType }, { name: rel.to, type: rel.toType }]),
     ]);
     const existing = await graph.listEntityKeys(indexName);
-    const canon = buildEntityCanonicalizer(mentions, existing);
+    const canon = buildEntityCanonicalizer(mentions, existing, { definitions });
+    const chunkById = new Map(graphChunks.map((c) => [c.id, c]));
 
     const allEntities = [];
     const allRelations = [];
@@ -192,7 +206,7 @@ ${passages}`;
     for (const { chunkId, entities, relations } of extracted) {
         for (const e of entities) {
             const c = canon(e.name);
-            allEntities.push({ name: c.name, type: c.type, description: e.description || '' });
+            allEntities.push({ name: c.name, type: c.type, description: e.description || '', aliases: c.aliases });
             chunkEntityLinks.push({ chunkId, name: c.name, type: c.type });
         }
         for (const rel of relations) {
@@ -200,6 +214,7 @@ ${passages}`;
             const to = canon(rel.to);
             if (from.name === to.name && from.type === to.type) continue;
             allEntities.push({ ...from, description: '' }, { ...to, description: '' });
+            const source = chunkById.get(chunkId);
             // Relation endpoints are mentioned by this chunk too. Linking them
             // keeps them reachable from passages and prevents
             // clearGraphDocument from deleting them as "unreferenced".
@@ -209,6 +224,9 @@ ${passages}`;
                 to: to.name, toType: to.type,
                 type: canonicalRelation(rel.type),
                 evidence: rel.evidence || '',
+                chunkId,
+                page: source?.page,
+                pageEnd: source?.pageEnd,
             });
         }
     }
@@ -216,11 +234,13 @@ ${passages}`;
     console.log('  Writing entities and relations to Neo4j...');
     await graph.batchUpsertEntities(indexName, allEntities);
     await graph.batchLinkChunkEntities(indexName, chunkEntityLinks);
-    await graph.batchUpsertRelations(indexName, allRelations, documentId);
+    const relations = aggregateRelations(allRelations);
+    await graph.batchUpsertRelations(indexName, relations, documentId);
 
     const uniqueEntities = new Set(allEntities.map((e) => `${e.name}||${e.type}`)).size;
     console.log(
-        `Graph built: ${uniqueEntities} entities, ${allRelations.length} relations ` +
+        `Graph built: ${uniqueEntities} entities, ${relations.length} relations ` +
+        `(${definitions.length} abbreviations resolved) ` +
         `(skipped ${graphChunks.length - candidates.length} short chunks` +
         `${failedBatches ? `, ${failedBatches}/${batches.length} extraction batches failed` : ''}).`
     );
@@ -228,7 +248,7 @@ ${passages}`;
     report('done', 100);
     return {
         entities: uniqueEntities,
-        relations: allRelations.length,
+        relations: relations.length,
         failedBatches,
         totalBatches: batches.length,
     };
