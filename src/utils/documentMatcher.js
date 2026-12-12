@@ -6,94 +6,85 @@ const NUMBER_WORDS = {
 };
 
 export function parsePageNumber(text) {
-    const m = String(text || '').match(/page\s+(\w+)/i);
+    const m = String(text || '').match(/\bpage\s+(\w+)/i);
     if (!m) return null;
     const w = m[1].toLowerCase();
     if (/^\d+$/.test(w)) return parseInt(w, 10);
     return NUMBER_WORDS[w] || null;
 }
 
+// Words that signal the question needs more than one page or document.
+const MULTI_PART = /\b(compare|comparison|versus|vs\.?|difference|differ|differs|and|also|both|between|relate|related|relation|relationship|section|chapter|other|previous|next|across|whole|entire|all)\b/i;
+
+/**
+ * True only for short questions about exactly one page ("summarize page 4",
+ * "what does page 3 say about fees?"). Multi-part or comparative questions
+ * must go through normal retrieval so their other parts are not dropped.
+ */
+export function isSimplePageQuestion(question) {
+    const text = String(question || '').trim();
+    if (!text) return false;
+    const refs = text.match(/\bpages?\s+\w+/gi) || [];
+    if (refs.length !== 1 || /\bpages\b/i.test(text)) return false;
+    if (text.split(/\s+/).length > 12) return false;
+    return !MULTI_PART.test(text);
+}
+
+const COMPARATIVE = /\b(compare|comparison|versus|vs\.?|difference|differences|differ|both|each|across|between|common|similar|similarities|all (the )?(documents|files|pdfs|reports))\b/i;
+
+const GENERIC_NAME_WORDS = new Set([
+    'pdf', 'the', 'and', 'for', 'doc', 'document', 'file', 'final', 'copy', 'version',
+    'draft', 'new', 'old', 'scan', 'scanned', 'page', 'pages',
+]);
+
+function stripPdf(n) {
+    return n.endsWith('pdf') ? n.slice(0, -3) : n;
+}
+
+function nameTokens(name) {
+    return String(name || '')
+        .toLowerCase()
+        .replace(/\.pdf$/i, '')
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 3 && !GENERIC_NAME_WORDS.has(w));
+}
+
+function questionTokens(question) {
+    return new Set(String(question || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
+}
+
+/**
+ * Documents the question explicitly refers to by name. A document counts as
+ * referenced when its full name appears in the question, or when all of its
+ * distinctive name words (at least two of them for long names) appear as
+ * whole words.
+ */
+export function findReferencedDocuments(question, documents = []) {
+    const qNorm = normalizeName(question);
+    const qTokens = questionTokens(question);
+    return (documents || []).filter((d) => {
+        const full = stripPdf(normalizeName(d.name));
+        if (full.length >= 4 && qNorm.includes(full)) return true;
+        const tokens = nameTokens(d.name);
+        if (tokens.length === 0) return false;
+        const hits = tokens.filter((t) => qTokens.has(t)).length;
+        return hits === tokens.length || hits >= 2;
+    });
+}
+
+/**
+ * Decide whether a question should be restricted to a single document.
+ * Only returns a match when exactly one document is clearly named and the
+ * question is not comparative; otherwise the search stays across all the
+ * selected documents. It never answers on its own (no "did you mean").
+ *
+ * @returns {{ matched: object | null, referenced: object[], suggestion: null }}
+ */
 export function matchDocument(question, documents) {
-    if (!documents || documents.length === 0) return { matched: null, suggestion: null };
+    if (!documents || documents.length === 0) return { matched: null, referenced: [], suggestion: null };
 
-    const q = String(question || '').toLowerCase();
-    const norm = normalizeName;
-
-    // 1. Try "page <num/word> of/in/from <docname>"
-    const pageDocMatch = q.match(/page\s+\w+\s+(?:of|in|from|in the|from the)\s+(.+?)(?:\s*[?.!,]|\s*$)/i);
-    let candidate = pageDocMatch ? pageDocMatch[1].trim() : null;
-
-    // 2. Try "in/from/of <docname>.pdf"
-    if (!candidate) {
-        const m = q.match(/(?:in|from|of)\s+(?:the\s+)?(.+?\.pdf)\b/i);
-        if (m && m[1]) candidate = m[1].trim();
-    }
-
-    // 3. Try "in/from/of <docname>" (generic, but skip "page N")
-    if (!candidate) {
-        const m = q.match(/(?:in|from|of)\s+(?:the\s+)?([A-Za-z0-9 _-]+?)(?:\s*[?.!,]|\s*$)/i);
-        if (m && m[1]) {
-            const c = m[1].trim();
-            if (!/^page\s+\w+$/i.test(c)) candidate = c;
-        }
-    }
-
-    // 4. If candidate found, only treat it as a document reference when it
-    //    actually overlaps with one of the known document names. Generic phrases
-    //    such as "the company", "the loan", or "this document" must not hijack
-    //    the query.
-    if (candidate) {
-        const candidateWords = candidate.toLowerCase().split(/\s+/).filter((w) => w.length >= 3);
-        const docWords = documents.flatMap((d) =>
-            String(d.name || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3)
-        );
-        if (!candidateWords.some((w) => docWords.includes(w))) {
-            return { matched: null, suggestion: null };
-        }
-
-        const cn = norm(candidate);
-        // Exact or substring match
-        for (const doc of documents) {
-            const dn = norm(doc.name || '');
-            if (dn === cn || dn.includes(cn) || cn.includes(dn)) {
-                return { matched: doc, suggestion: null };
-            }
-        }
-        // Try matching individual words from the candidate (last word first)
-        const words = candidate.split(/\s+/).reverse();
-        for (const w of words) {
-            const wn = norm(w);
-            if (wn.length < 3) continue;
-            for (const doc of documents) {
-                const dn = norm(doc.name || '');
-                if (dn.includes(wn)) {
-                    return { matched: doc, suggestion: null };
-                }
-            }
-        }
-        // Fuzzy: find closest by shared prefix
-        let best = null;
-        let bestScore = 0;
-        for (const doc of documents) {
-            const dn = norm(doc.name || '');
-            let i = 0;
-            while (i < cn.length && i < dn.length && cn[i] === dn[i]) i++;
-            if (i > bestScore) { bestScore = i; best = doc; }
-        }
-        if (best && bestScore >= 5) {
-            return { matched: null, suggestion: `Did you mean "${best.name}"?` };
-        }
-        return { matched: null, suggestion: `I don't have a document matching "${candidate}". Available: ${documents.map((d) => d.name).join(', ')}` };
-    }
-
-    // 5. No explicit document name — check if any document name is a substring of the question.
-    const matches = documents.filter((doc) => q.includes((doc.name || '').toLowerCase()));
-    if (matches.length === 1) {
-        return { matched: matches[0], suggestion: null };
-    }
-    if (matches.length > 1) {
-        return { matched: null, suggestion: null };
-    }
-
-    return { matched: null, suggestion: null };
+    const referenced = findReferencedDocuments(question, documents);
+    const comparative = COMPARATIVE.test(String(question || ''));
+    const matched = referenced.length === 1 && !comparative ? referenced[0] : null;
+    return { matched, referenced, suggestion: null };
 }

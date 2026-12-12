@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
 import UploadZone from '../components/UploadZone';
 import PdfList from '../components/PdfList';
@@ -15,32 +15,49 @@ function formatSize(bytes) {
 export default function Dashboard() {
   const { user, logout, authFetch } = useAuth();
   const [pdfs, setPdfs] = useState([]);
-  const [uploading, setUploading] = useState(null);
+  // In-flight browser uploads: { [tempId]: { name, progress } }
+  const [uploads, setUploads] = useState({});
+  const [uploadErrors, setUploadErrors] = useState([]);
   const [buildGraph, setBuildGraph] = useState(false);
   const [selectedDocs, setSelectedDocs] = useState([]);
   const [confirmLogout, setConfirmLogout] = useState(false);
+  const tempCounter = useRef(0);
 
   const loadPdfs = useCallback(async () => {
     try {
       const res = await authFetch('/api/pdfs');
       if (res.status === 401) return;
       const data = await res.json();
-      if (res.ok) setPdfs(data.pdfs || []);
-      else console.error('Failed to load PDFs:', data.error);
+      if (res.ok) {
+        // Keep placeholders for files that are still uploading from this browser.
+        setPdfs(prev => [
+          ...prev.filter(p => String(p.id).startsWith('tmp-') && p.status === 'uploading'),
+          ...(data.pdfs || []),
+        ]);
+      } else console.error('Failed to load PDFs:', data.error);
     } catch (e) { console.error(e); }
   }, [authFetch]);
 
   useEffect(() => { loadPdfs(); }, [loadPdfs]);
 
   useEffect(() => {
-    const hasIndexing = pdfs.some(p => p.status === 'indexing' || p.status === 'uploading');
-    if (!hasIndexing) return;
-    const t = setInterval(loadPdfs, 1000);
+    const busy = pdfs.some(p => ['indexing', 'uploading', 'queued'].includes(p.status) || p.graphQueued);
+    if (!busy) return;
+    // Poll faster while something is actively indexing, slower while only queued.
+    const active = pdfs.some(p => p.status === 'indexing');
+    const t = setInterval(loadPdfs, active ? 1500 : 4000);
     return () => clearInterval(t);
   }, [pdfs, loadPdfs]);
 
+  const finishUpload = (tempId) => setUploads(prev => {
+    const next = { ...prev };
+    delete next[tempId];
+    return next;
+  });
+
   const handleUpload = useCallback((file) => {
-    const tempId = `tmp-${Date.now()}`;
+    tempCounter.current += 1;
+    const tempId = `tmp-${Date.now()}-${tempCounter.current}`;
     const entry = {
       id: tempId,
       name: file.name,
@@ -49,7 +66,7 @@ export default function Dashboard() {
       status: 'uploading',
       progress: 0,
       phase: '',
-      graphEnabled: buildGraph,
+      graphEnabled: false,
     };
     setPdfs(prev => [entry, ...prev]);
 
@@ -63,11 +80,11 @@ export default function Dashboard() {
       if (e.lengthComputable) {
         const pct = Math.round((e.loaded / e.total) * 100);
         setPdfs(prev => prev.map(x => x.id === tempId ? { ...x, progress: pct } : x));
-        setUploading({ name: file.name, progress: pct });
+        setUploads(prev => ({ ...prev, [tempId]: { name: file.name, progress: pct } }));
       }
     };
     xhr.onload = () => {
-      setUploading(null);
+      finishUpload(tempId);
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const data = JSON.parse(xhr.responseText);
@@ -80,17 +97,28 @@ export default function Dashboard() {
         setPdfs(prev => prev.filter(x => x.id !== tempId));
         let msg = 'Upload failed';
         try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
-        alert(msg);
+        setUploadErrors(prev => [...prev, `${file.name}: ${msg}`]);
       }
     };
     xhr.onerror = () => {
-      setUploading(null);
+      finishUpload(tempId);
       setPdfs(prev => prev.filter(x => x.id !== tempId));
-      alert('Network error');
+      setUploadErrors(prev => [...prev, `${file.name}: network error`]);
     };
-    setUploading({ name: file.name, progress: 0 });
+    setUploads(prev => ({ ...prev, [tempId]: { name: file.name, progress: 0 } }));
     xhr.send(form);
   }, [loadPdfs, buildGraph]);
+
+  const handleRetry = async (id) => {
+    try {
+      const res = await authFetch(`/api/pdfs/${id}/retry`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Retry failed');
+      loadPdfs();
+    } catch (e) {
+      setUploadErrors(prev => [...prev, e.message]);
+    }
+  };
 
   const removePdf = async (id) => {
     const prev = pdfs;
@@ -105,13 +133,13 @@ export default function Dashboard() {
   };
 
   const handleBuildGraph = async (id) => {
-    setPdfs(prev => prev.map(p => (p.id || p._id) === id ? { ...p, status: 'indexing', phase: 'graph', progress: 0, graphEnabled: true } : p));
+    setPdfs(prev => prev.map(p => (p.id || p._id) === id ? { ...p, phase: 'graph-queued', graphQueued: true, warning: null } : p));
     try {
       const res = await authFetch(`/api/pdfs/${id}/build-graph`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to start graph build');
     } catch (e) {
-      setPdfs(prev => prev.map(p => (p.id || p._id) === id ? { ...p, status: 'indexed', phase: '', progress: 0, graphEnabled: false } : p));
+      setPdfs(prev => prev.map(p => (p.id || p._id) === id ? { ...p, phase: '', graphQueued: false } : p));
       alert(e.message || 'Network error');
     }
   };
@@ -136,8 +164,8 @@ export default function Dashboard() {
 
       <div className="grid">
         <div className="panel">
-          <h2>Upload PDF</h2>
-          <p className="hint">Add a PDF to your workspace. Max 25 MB, PDF only.</p>
+          <h2>Upload PDFs</h2>
+          <p className="hint">Add PDFs to your workspace. Max 25 MB each; several files are indexed one after another.</p>
           <UploadZone onUpload={handleUpload} />
           <label style={{
             display: 'flex', alignItems: 'flex-start', gap: 10, marginTop: 14,
@@ -157,12 +185,19 @@ export default function Dashboard() {
               </div>
             </div>
           </label>
-          {uploading && (
-            <div style={{ marginTop: 12 }}>
+          {Object.entries(uploads).map(([id, u]) => (
+            <div key={id} style={{ marginTop: 12 }}>
               <div style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 6 }}>
-                Uploading {uploading.name}… {uploading.progress}%
+                Uploading {u.name}… {u.progress}%
               </div>
-              <div className="progress"><div style={{ width: `${uploading.progress}%` }} /></div>
+              <div className="progress"><div style={{ width: `${u.progress}%` }} /></div>
+            </div>
+          ))}
+          {uploadErrors.length > 0 && (
+            <div className="alert error" style={{ marginTop: 12 }}>
+              {uploadErrors.map((msg, i) => <div key={i}>{msg}</div>)}
+              <button type="button" className="btn btn-ghost" style={{ width: 'auto', padding: '4px 10px', fontSize: 12, marginTop: 6 }}
+                onClick={() => setUploadErrors([])}>Dismiss</button>
             </div>
           )}
         </div>
@@ -170,7 +205,7 @@ export default function Dashboard() {
         <div className="panel">
           <h2>Your PDFs</h2>
           <p className="hint">{pdfs.length} file{pdfs.length === 1 ? '' : 's'} in your workspace.</p>
-          <PdfList items={pdfs.map(p => ({ id: p.id || p._id, name: p.name, size: p.size, uploadedAt: p.uploadedAt, status: p.status, phase: p.phase, progress: p.progress, graphEnabled: p.graphEnabled, error: p.error }))} onRemove={removePdf} onBuildGraph={handleBuildGraph} />
+          <PdfList items={pdfs.map(p => ({ id: p.id || p._id, name: p.name, size: p.size, uploadedAt: p.uploadedAt, status: p.status, phase: p.phase, progress: p.progress, graphEnabled: p.graphEnabled, error: p.error, warning: p.warning, queuePosition: p.queuePosition, canRetry: p.canRetry, graphQueued: p.graphQueued }))} onRemove={removePdf} onBuildGraph={handleBuildGraph} onRetry={handleRetry} />
         </div>
       </div>
 

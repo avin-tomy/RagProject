@@ -12,22 +12,33 @@ import fs from 'node:fs';
 
 import { User } from './models/User.js';
 import { Pdf } from './models/Pdf.js';
+import { loadChunksForPdfs } from './models/Chunk.js';
 import { authMiddleware } from './middleware/auth.js';
 import { generateIndexName } from './utils/indexName.js';
 import { matchDocument } from './utils/documentMatcher.js';
+import { withDisplayNames } from './utils/displayNames.js';
 import {
     createEmbeddingModel,
     createChatModel,
     createRewriteModel,
     createPineconeClient,
     getScoreThreshold,
+    getSharedIndexName,
     assertIndexCompatible,
     isNotFoundError,
+    MAX_PDFS_PER_USER,
+    MAX_PENDING_PER_USER,
+    INDEX_CONCURRENCY,
+    INDEX_CONCURRENCY_PER_USER,
+    CHUNK_CACHE_MAX_USERS,
+    CHUNK_CACHE_MAX_MB,
+    CHUNK_CACHE_TTL_MINUTES,
 } from './config.js';
 import { PineconeStore } from '@langchain/pinecone';
 import { createChatSession } from './query.js';
-import { indexing } from './indexing.js';
-import { buildKnowledgeGraph } from './graphBuilder.js';
+import { createJobQueue } from './jobQueue.js';
+import { createPdfJobs } from './pdfJobs.js';
+import { createChunkCache } from './chunkCache.js';
 import * as graph from './graph.js';
 import { HumanMessage, AIMessage } from '@langchain/core/messages';
 
@@ -47,6 +58,10 @@ const ALLOWED_ORIGINS = (process.env.CORS_ORIGINS || '')
     .map((s) => s.trim())
     .filter(Boolean);
 
+// All users share one Pinecone index; each user has their own namespace
+// (user.pineconeIndexName, also used as the user's key in Neo4j).
+const SHARED_INDEX_NAME = getSharedIndexName();
+
 const app = express();
 app.use(cors({
     origin: (origin, cb) => {
@@ -58,17 +73,55 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '1mb' }));
 
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const storage = multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, UPLOADS_DIR),
-    filename: (_req, file, cb) => cb(null, `${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`),
+    filename: (_req, file, cb) => cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`),
 });
 const upload = multer({
     storage,
-    limits: { fileSize: 25 * 1024 * 1024 },
+    limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
     fileFilter: (_req, file, cb) => {
         if (file.mimetype === 'application/pdf' || file.originalname.toLowerCase().endsWith('.pdf')) cb(null, true);
-        else cb(new Error('Only PDF files are allowed'));
+        else cb(Object.assign(new Error('Only PDF files are allowed'), { status: 400 }));
     },
+});
+
+// Multer errors (too large, wrong type) as JSON 400s instead of HTML 500s.
+function uploadSingle(req, res, next) {
+    upload.single('file')(req, res, (err) => {
+        if (!err) return next();
+        const message = err.code === 'LIMIT_FILE_SIZE'
+            ? `File too large. Maximum size is ${MAX_UPLOAD_BYTES / 1024 / 1024} MB.`
+            : err.message || 'Upload failed';
+        return res.status(err.status || 400).json({ error: message });
+    });
+}
+
+// ---------- Background jobs, caches ----------
+const queue = createJobQueue({
+    concurrency: INDEX_CONCURRENCY,
+    perUserConcurrency: INDEX_CONCURRENCY_PER_USER,
+});
+
+const chunkCache = createChunkCache({
+    maxUsers: CHUNK_CACHE_MAX_USERS,
+    maxBytes: CHUNK_CACHE_MAX_MB * 1024 * 1024,
+    ttlMs: CHUNK_CACHE_TTL_MINUTES * 60 * 1000,
+    loadDocuments: async (documents) => {
+        const byPdf = await loadChunksForPdfs(documents.map((d) => d.documentId));
+        return documents.map((d) => ({
+            documentId: d.documentId,
+            name: d.name,
+            chunks: byPdf.get(d.documentId) || [],
+        }));
+    },
+});
+
+const jobs = createPdfJobs({
+    queue,
+    sharedIndexName: SHARED_INDEX_NAME,
+    onDocumentsChanged: (userId) => chunkCache.invalidate(userId),
 });
 
 // ---------- Mongo connection ----------
@@ -80,17 +133,10 @@ try {
     await mongoose.connect(MONGODB_URI);
     console.log('Connected to MongoDB Atlas');
 
-    // Recover PDFs stuck in 'indexing' from a previous crash/restart.
     try {
-        const stuck = await Pdf.updateMany(
-            { status: 'indexing' },
-            { $set: { status: 'failed', error: 'Indexing was interrupted (server restart). Please re-upload.' } }
-        );
-        if (stuck.modifiedCount > 0) {
-            console.log(`Recovered ${stuck.modifiedCount} stuck indexing record(s).`);
-        }
+        await jobs.migrateEmbeddedChunks();
     } catch (err) {
-        console.warn('Could not recover stuck records:', err.message);
+        console.warn('Could not migrate embedded chunks:', err.message);
     }
 
     if (process.env.NEO4J_URI) {
@@ -106,6 +152,13 @@ try {
         }
     } else {
         console.log('Neo4j not configured (graph features disabled).');
+    }
+
+    // Re-queue uploads and graph builds interrupted by a restart.
+    try {
+        await jobs.recoverJobs();
+    } catch (err) {
+        console.warn('Could not recover pending jobs:', err.message);
     }
 } catch (err) {
     console.error('Failed to connect to MongoDB:', err.message);
@@ -127,6 +180,7 @@ app.post('/api/auth/signup', async (req, res) => {
         if (exists) return res.status(409).json({ error: 'An account with this email already exists' });
 
         const passwordHash = await bcrypt.hash(password, 10);
+        // Per-user key: Pinecone namespace and Neo4j indexName.
         const pineconeIndexName = generateIndexName();
         const user = await User.create({ name, email, passwordHash, pineconeIndexName });
         const token = signToken(user);
@@ -163,57 +217,66 @@ app.get('/api/auth/me', authMiddleware, async (req, res) => {
 });
 
 // ---------- PDFs ----------
-app.post('/api/pdfs', authMiddleware, upload.single('file'), async (req, res) => {
+const PENDING_STATUSES = ['uploading', 'queued', 'indexing'];
+
+async function uploadLimitError(userId) {
+    const [total, pending] = await Promise.all([
+        Pdf.countDocuments({ userId }),
+        Pdf.countDocuments({ userId, status: { $in: PENDING_STATUSES } }),
+    ]);
+    if (total >= MAX_PDFS_PER_USER) {
+        return `You have reached the limit of ${MAX_PDFS_PER_USER} PDFs. Remove some PDFs before uploading more.`;
+    }
+    if (pending >= MAX_PENDING_PER_USER) {
+        return `You already have ${pending} PDFs waiting to be indexed. Please wait for them to finish before uploading more.`;
+    }
+    return null;
+}
+
+// Reject before receiving the file body when the user is already at a limit.
+async function checkUploadLimits(req, res, next) {
+    try {
+        const error = await uploadLimitError(req.user.id);
+        if (error) return res.status(429).json({ error });
+        next();
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+}
+
+app.post('/api/pdfs', authMiddleware, checkUploadLimits, uploadSingle, async (req, res) => {
+    const removeUpload = () => req.file && fs.promises.unlink(req.file.path).catch(() => {});
     try {
         if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
         const user = await User.findById(req.user.id);
-        if (!user) return res.status(404).json({ error: 'User not found' });
+        if (!user) {
+            await removeUpload();
+            return res.status(404).json({ error: 'User not found' });
+        }
+        // Re-check: several uploads may have been in flight at once.
+        const limitError = await uploadLimitError(user._id);
+        if (limitError) {
+            await removeUpload();
+            return res.status(429).json({ error: limitError });
+        }
 
         const buildGraph = req.body?.buildGraph === 'true' || req.body?.buildGraph === true;
-        const docName = path.basename(req.file.path);
-
         const pdf = await Pdf.create({
             userId: user._id,
             originalName: req.file.originalname,
             storedPath: req.file.path,
-            docName,
+            docName: path.basename(req.file.path),
             size: req.file.size,
-            status: 'indexing',
-            graphEnabled: buildGraph && !!graph.getDriver(),
+            status: 'queued',
+            graphRequested: buildGraph && !!graph.getDriver(),
+            graphEnabled: false,
             indexName: user.pineconeIndexName,
         });
 
-        // Index asynchronously
-        (async () => {
-            try {
-                await indexing({
-                    pdfPath: req.file.path,
-                    dryRun: false,
-                    indexName: user.pineconeIndexName,
-                    buildGraph,
-                    documentId: pdf._id.toString(),
-                    onProgress: async (phase, pct) => {
-                        await Pdf.findByIdAndUpdate(pdf._id, { phase, progress: pct });
-                    },
-                    onChunks: async (chunks) => {
-                        await Pdf.findByIdAndUpdate(pdf._id, { chunks });
-                    },
-                    onTotalPages: async (totalPages) => {
-                        await Pdf.findByIdAndUpdate(pdf._id, { pageCount: totalPages });
-                    },
-                });
-                await Pdf.findByIdAndUpdate(pdf._id, { status: 'indexed', phase: 'done', progress: 100 });
-            } catch (err) {
-                console.error('Indexing failed for', pdf._id, err);
-                await Pdf.findByIdAndUpdate(pdf._id, { status: 'failed', error: err.message });
-            } finally {
-                // The original file is no longer needed after indexing.
-                try { await fs.promises.unlink(req.file.path); } catch { /* ignore */ }
-            }
-        })();
-
-        res.json({ pdf: serializePdf(pdf) });
+        jobs.enqueueIndex(pdf);
+        res.json({ pdf: serializePdf(pdf.toObject()) });
     } catch (err) {
+        await removeUpload();
         console.error('Upload error:', err);
         res.status(500).json({ error: err.message || 'Upload failed' });
     }
@@ -221,8 +284,26 @@ app.post('/api/pdfs', authMiddleware, upload.single('file'), async (req, res) =>
 
 app.get('/api/pdfs', authMiddleware, async (req, res) => {
     try {
-        const pdfs = await Pdf.find({ userId: req.user.id }).sort({ createdAt: -1 });
-        res.json({ pdfs: pdfs.map(serializePdf) });
+        // Metadata only: the dashboard polls this while anything is indexing.
+        const pdfs = await Pdf.find({ userId: req.user.id }).sort({ createdAt: -1 }).lean();
+        res.json({ pdfs: withDisplayNames(pdfs).map(serializePdf) });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// Retry a failed upload using the file kept on disk.
+app.post('/api/pdfs/:id/retry', authMiddleware, async (req, res) => {
+    try {
+        const pdf = await Pdf.findOne({ _id: req.params.id, userId: req.user.id }).lean();
+        if (!pdf) return res.status(404).json({ error: 'Not found' });
+        if (pdf.status !== 'failed') return res.status(400).json({ error: 'Only failed uploads can be retried' });
+        if (!jobs.fileExists(pdf.storedPath)) {
+            return res.status(410).json({ error: 'The uploaded file is no longer available. Please upload it again.' });
+        }
+        await Pdf.updateOne({ _id: pdf._id }, { $set: { status: 'queued', error: null, phase: '', progress: 0 } });
+        jobs.enqueueIndex(pdf);
+        res.json({ ok: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -231,73 +312,20 @@ app.get('/api/pdfs', authMiddleware, async (req, res) => {
 // ---------- Build graph for an already-indexed PDF ----------
 app.post('/api/pdfs/:id/build-graph', authMiddleware, async (req, res) => {
     try {
-        const pdf = await Pdf.findOne({ _id: req.params.id, userId: req.user.id });
+        const pdf = await Pdf.findOne({ _id: req.params.id, userId: req.user.id }).lean();
         if (!pdf) return res.status(404).json({ error: 'Not found' });
-        let docName = pdf.docName || pdf.originalName.replace(/[^a-zA-Z0-9._-]/g, '_');
-
-        if (!pdf.chunks || pdf.chunks.length === 0) {
-            // Fallback: fetch chunks from Pinecone (for PDFs indexed before chunks were stored).
-            try {
-                const pinecone = createPineconeClient();
-                const pineconeIndex = pinecone.Index(pdf.indexName);
-                const stats = await pineconeIndex.describeIndexStats();
-                const count = stats.totalRecordCount || 0;
-                if (count === 0) {
-                    return res.status(400).json({ error: 'No vectors found in index. Re-upload the PDF first.' });
-                }
-                // Derive the doc name from the first vector id (format: <docName>-<index>).
-                const list = await pineconeIndex.listPaginated({ limit: 1 });
-                const firstId = list.vectors?.[0]?.id;
-                const derivedDocName = firstId ? firstId.replace(/-\d+$/, '') : docName;
-                const ids = Array.from({ length: count }, (_, i) => `${derivedDocName}-${i}`);
-                const fetched = await pineconeIndex.fetch(ids);
-                const records = fetched.records || {};
-                const chunks = [];
-                for (let i = 0; i < count; i++) {
-                    const rec = records[`${derivedDocName}-${i}`];
-                    const text = rec?.metadata?.text || rec?.metadata?.pageContent || '';
-                    if (text) {
-                        chunks.push({ text, page: rec.metadata?.page, pageEnd: rec.metadata?.pageEnd });
-                    }
-                }
-                if (chunks.length === 0) {
-                    return res.status(400).json({ error: 'Could not retrieve chunk text from Pinecone. Re-upload the PDF.' });
-                }
-                pdf.chunks = chunks;
-                pdf.docName = derivedDocName;
-                await pdf.save();
-                docName = derivedDocName;
-            } catch (err) {
-                console.error('Fallback chunk fetch failed:', err);
-                return res.status(400).json({ error: 'No stored chunks. Re-upload the PDF first.' });
-            }
-        }
         if (!graph.getDriver()) {
             return res.status(400).json({ error: 'Neo4j is not configured on the server' });
         }
+        if (pdf.status !== 'indexed') {
+            return res.status(400).json({ error: 'The PDF must finish indexing before a graph can be built' });
+        }
+        const capacity = await graph.checkCapacity();
+        if (!capacity.ok) return res.status(507).json({ error: capacity.message });
 
-        await Pdf.findByIdAndUpdate(pdf._id, { status: 'indexing', phase: 'graph', progress: 0, graphEnabled: true });
-
-        (async () => {
-            try {
-                await buildKnowledgeGraph({
-                    indexName: pdf.indexName,
-                    docName,
-                    documentId: pdf._id.toString(),
-                    chunks: pdf.chunks,
-                    totalPages: 0,
-                    onProgress: async (phase, pct) => {
-                        await Pdf.findByIdAndUpdate(pdf._id, { phase, progress: pct });
-                    },
-                });
-                await Pdf.findByIdAndUpdate(pdf._id, { status: 'indexed', graphEnabled: true, phase: 'done', progress: 100 });
-            } catch (err) {
-                console.error('Graph build failed for', pdf._id, err);
-                await Pdf.findByIdAndUpdate(pdf._id, { status: 'indexed', phase: 'failed', error: err.message });
-            }
-        })();
-
-        res.json({ ok: true, message: 'Graph build started' });
+        await Pdf.updateOne({ _id: pdf._id }, { $set: { phase: 'graph-queued', graphRequested: true, warning: null } });
+        jobs.enqueueGraph(pdf);
+        res.json({ ok: true, message: 'Graph build queued' });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -305,26 +333,12 @@ app.post('/api/pdfs/:id/build-graph', authMiddleware, async (req, res) => {
 
 app.delete('/api/pdfs/:id', authMiddleware, async (req, res) => {
     try {
-        const pdf = await Pdf.findOne({ _id: req.params.id, userId: req.user.id });
+        const pdf = await Pdf.findOne({ _id: req.params.id, userId: req.user.id }).lean();
         if (!pdf) return res.status(404).json({ error: 'Not found' });
-
-        // Remove the stored file from disk.
-        try { await fs.promises.unlink(pdf.storedPath); } catch { /* ignore */ }
-
-        // Remove this document's vectors from the shared user index.
-        try {
-            const pinecone = createPineconeClient();
-            const pineconeIndex = pinecone.Index(pdf.indexName);
-            await pineconeIndex.deleteMany({ documentId: pdf._id.toString() });
-        } catch { /* ignore */ }
-
-        // Remove this document's graph data.
-        try {
-            const { clearGraphDocument } = await import('./graph.js');
-            await clearGraphDocument(pdf.indexName, pdf._id.toString());
-        } catch { /* ignore */ }
-
         await Pdf.deleteOne({ _id: pdf._id });
+        // File, vectors, chunks and graph data. A job still running for this
+        // PDF notices the deletion and cleans up after itself.
+        await jobs.cleanupDocument(pdf);
         res.json({ ok: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -332,17 +346,21 @@ app.delete('/api/pdfs/:id', authMiddleware, async (req, res) => {
 });
 
 function serializePdf(p) {
+    const queued = p.status === 'queued' || p.phase === 'graph-queued';
     return {
         id: p._id,
-        name: p.originalName,
+        name: p.displayName || p.originalName,
         size: formatSize(p.size),
         status: p.status,
         phase: p.phase || '',
         progress: p.progress || 0,
         graphEnabled: p.graphEnabled || false,
+        graphQueued: p.phase === 'graph-queued',
+        queuePosition: queued ? jobs.queuePosition(p) : 0,
         error: p.error,
+        warning: p.warning,
+        canRetry: p.status === 'failed' && jobs.fileExists(p.storedPath),
         uploadedAt: p.createdAt ? new Date(p.createdAt).toLocaleString() : '',
-        indexName: p.indexName,
     };
 }
 
@@ -350,6 +368,37 @@ function formatSize(bytes) {
     if (bytes < 1024) return bytes + ' B';
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
     return (bytes / 1024 / 1024).toFixed(2) + ' MB';
+}
+
+const UI_GREETING = 'Hi! Ask me anything about your indexed PDFs.';
+
+function sanitizeHistory(history) {
+    if (!Array.isArray(history)) return [];
+    return history
+        .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+        .filter((m) => !m.local && m.content !== UI_GREETING && !(m.role === 'assistant' && m.content.startsWith('Error: ')))
+        .map((m) => ({ role: m.role, content: m.content }));
+}
+
+// The shared index's configuration rarely changes; check it at most every
+// few minutes instead of on every question.
+let indexCheck = { at: 0, promise: null };
+function checkSharedIndex(pinecone) {
+    if (indexCheck.promise && Date.now() - indexCheck.at < 5 * 60 * 1000) return indexCheck.promise;
+    indexCheck = {
+        at: Date.now(),
+        promise: pinecone.describeIndex(SHARED_INDEX_NAME)
+            .then((index) => {
+                assertIndexCompatible(index, SHARED_INDEX_NAME);
+                return true;
+            })
+            .catch((err) => {
+                indexCheck = { at: 0, promise: null };
+                if (isNotFoundError(err)) return false;
+                throw err;
+            }),
+    };
+    return indexCheck.promise;
 }
 
 // ---------- Query ----------
@@ -362,83 +411,90 @@ app.post('/api/query', authMiddleware, async (req, res) => {
         const user = await User.findById(req.user.id);
         if (!user) return res.status(404).json({ error: 'User not found' });
 
-        // Index name is request-scoped (user.pineconeIndexName); never mutate process.env.
+        // Only real conversation turns are sent to the model: UI-only messages
+        // (the greeting, error bubbles) are dropped.
+        const priorTurns = sanitizeHistory(history);
+        const reply = (answer) => res.json({
+            answer,
+            history: [...priorTurns, { role: 'user', content: question.trim() }, { role: 'assistant', content: answer }],
+        });
 
-        const scoreThreshold = getScoreThreshold();
-        const embeddingModel = createEmbeddingModel();
-        const model = createChatModel();
-        const rewriteModel = createRewriteModel();
+        // Documents the user may query. Display names are computed over all of
+        // the user's PDFs so they match what the dashboard shows.
+        const allPdfs = withDisplayNames(await Pdf.find({ userId: user._id })
+            .select('originalName createdAt status phase pageCount chunkCount')
+            .lean());
+        const queryable = allPdfs
+            .filter((p) => p.status === 'indexed' || (p.status === 'indexing' && p.phase === 'graph'))
+            .map((p) => ({
+                name: p.displayName,
+                documentId: p._id.toString(),
+                pageCount: p.pageCount || 0,
+                chunkCount: p.chunkCount || 0,
+            }));
+        if (queryable.length === 0) {
+            return reply('No documents are indexed yet. Please upload a PDF first, then ask your question.');
+        }
+
         const pinecone = createPineconeClient();
-        let index;
-        try { index = await pinecone.describeIndex(user.pineconeIndexName); }
-        catch (err) {
-            if (isNotFoundError(err)) throw new Error(`Index "${user.pineconeIndexName}" does not exist. Index a PDF first.`);
-            throw err;
+        if (!(await checkSharedIndex(pinecone))) {
+            return reply('No documents are indexed yet. Please upload a PDF first, then ask your question.');
         }
-        assertIndexCompatible(index, user.pineconeIndexName);
-        const pineconeIndex = pinecone.Index(user.pineconeIndexName);
-        const vectorStore = await PineconeStore.fromExistingIndex(embeddingModel, { pineconeIndex });
 
-        const agentic = process.env.AGENTIC_RAG === 'true';
-        let documentFilter = Array.isArray(documentIds) && documentIds.length
-            ? { documentId: { $in: documentIds } }
-            : null;
+        const embeddingModel = createEmbeddingModel({ purpose: 'query' });
+        const vectorStore = await PineconeStore.fromExistingIndex(embeddingModel, {
+            pineconeIndex: pinecone.Index(SHARED_INDEX_NAME),
+            namespace: user.pineconeIndexName,
+        });
 
-        // Document list for the agent's context (from MongoDB, always available).
-        const userPdfs = await Pdf.find({
-            userId: user._id,
-            $or: [{ status: 'indexed' }, { status: 'indexing', phase: 'graph' }],
-        }).select('originalName _id');
-        if (userPdfs.length === 0) {
-            return res.json({
-                answer: 'No documents are indexed yet. Please upload a PDF first, then ask your question.',
-                history: [...history, { role: 'user', content: question }, { role: 'assistant', content: 'No documents are indexed yet. Please upload a PDF first, then ask your question.' }],
-            });
+        // Agentic retrieval is the default; set AGENTIC_RAG=false to use the
+        // single-shot retrieval path instead.
+        const agentic = process.env.AGENTIC_RAG !== 'false';
+
+        // Restrict to the documents the user selected in the UI (ignoring ids
+        // that are not theirs). Tools only see this set, so the agent cannot
+        // search outside the selection.
+        let documents = queryable;
+        const selected = Array.isArray(documentIds) ? new Set(documentIds.map(String)) : null;
+        if (selected && selected.size) {
+            const chosen = documents.filter((d) => selected.has(d.documentId));
+            if (chosen.length) documents = chosen;
         }
-        const documents = userPdfs.map((p) => ({ name: p.originalName, documentId: p._id.toString() }));
 
-        // If the user mentioned a document name, try to match it.
-        let suggestion = null;
-        if (!Array.isArray(documentIds) || documentIds.length === 0) {
+        // In single-shot mode, narrow to one document only when the question
+        // clearly names exactly one and is not comparative. The agent makes
+        // this decision itself through the tools' "document" parameter.
+        if (!agentic && documents.length > 1) {
             const match = matchDocument(question, documents);
-            if (match.matched) {
-                // Auto-filter to the matched document.
-                documentFilter = { documentId: { $eq: match.matched.documentId } };
-            } else if (match.suggestion) {
-                suggestion = match.suggestion;
-            }
+            if (match.matched) documents = [match.matched];
         }
 
-        if (suggestion) {
-            const answer = suggestion;
-            return res.json({
-                answer,
-                history: [...history, { role: 'user', content: question }, { role: 'assistant', content: answer }],
-            });
-        }
+        // Always filter vectors to known, indexed documents of this user.
+        const documentFilter = { documentId: { $in: documents.map((d) => d.documentId) } };
+
+        // Cached per user across questions; tools restrict it to `documents`.
+        const chunkStore = await chunkCache.get(user._id.toString(), queryable);
 
         const session = createChatSession({
-            vectorStore, model, rewriteModel, scoreThreshold,
+            vectorStore,
+            model: createChatModel(),
+            rewriteModel: createRewriteModel(),
+            scoreThreshold: getScoreThreshold(),
             streaming: false, agentic, indexName: user.pineconeIndexName,
             documentFilter,
             documents,
+            chunkStore,
         });
 
-        for (const m of history) {
-            if (m.role === 'user') session.chatHistory.push(new HumanMessage(m.content));
-            else if (m.role === 'assistant') session.chatHistory.push(new AIMessage(m.content));
-        }
+        session.loadHistory(priorTurns.map((m) => (
+            m.role === 'user' ? new HumanMessage(m.content) : new AIMessage(m.content)
+        )));
 
         await session.chatting(question.trim());
 
         const last = session.chatHistory[session.chatHistory.length - 1];
-        const answer = (last && last.content) ? String(last.content) : '';
-        const updatedHistory = session.chatHistory.map(m => ({
-            role: m instanceof HumanMessage ? 'user' : 'assistant',
-            content: String(m.content),
-        }));
-
-        res.json({ answer, history: updatedHistory });
+        // Return the full conversation; only the model's prompt is pruned.
+        reply((last && last.content) ? String(last.content) : '');
     } catch (err) {
         console.error('Query error:', err);
         const msg = err.message || 'Query failed';
@@ -447,7 +503,7 @@ app.post('/api/query', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/api/health', (_req, res) => res.json({ ok: true }));
+app.get('/api/health', (_req, res) => res.json({ ok: true, queue: queue.stats(), chunkCache: chunkCache.stats() }));
 
 // Serve frontend (single-folder deploy)
 const FRONTEND_DIST = path.join(__dirname, '..', 'frontend', 'dist');
@@ -460,7 +516,7 @@ app.use((req, res, next) => {
 });
 
 const server = app.listen(PORT, () => {
-    console.log(`RAG API listening on http://localhost:${PORT}`);
+    console.log(`RAG API listening on http://localhost:${PORT} (Pinecone index "${SHARED_INDEX_NAME}")`);
 });
 
 async function shutdown(signal) {

@@ -22,8 +22,34 @@ export const CHAT_MODEL = process.env.CHAT_MODEL ||
     (isOpenRouter ? 'inclusionai/ling-3.0-flash' : 'gemini-3.8-flash');
 
 export const DEFAULT_SCORE_THRESHOLD = isOpenRouter ? 0.1 : 0.5;
-export const DEFAULT_TOP_K = Number(process.env.TOP_K) || 4;
+export const DEFAULT_TOP_K = Number(process.env.TOP_K) || 6;
 export const DEFAULT_MAX_HISTORY_MESSAGES = 10;
+
+function positiveIntEnv(name, fallback) {
+    const n = Number(process.env[name]);
+    return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+// ---- Multi-user / multi-PDF limits (all overridable via env) ----
+// PDFs a user may keep in their workspace.
+export const MAX_PDFS_PER_USER = positiveIntEnv('MAX_PDFS_PER_USER', 50);
+// PDFs a user may have waiting or indexing at the same time.
+export const MAX_PENDING_PER_USER = positiveIntEnv('MAX_PENDING_PER_USER', 10);
+// Indexing jobs running at once on this server, and per user.
+export const INDEX_CONCURRENCY = positiveIntEnv('INDEX_CONCURRENCY', 2);
+export const INDEX_CONCURRENCY_PER_USER = positiveIntEnv('INDEX_CONCURRENCY_PER_USER', 1);
+// Entity-extraction LLM calls in flight across all graph builds on this server.
+export const GRAPH_CONCURRENCY = positiveIntEnv('GRAPH_CONCURRENCY', 8);
+// Stop building new graphs before the Neo4j instance runs out of space
+// (Neo4j Aura Free allows 200k nodes / 400k relationships).
+export const GRAPH_MAX_NODES = positiveIntEnv('GRAPH_MAX_NODES', 180000);
+export const GRAPH_MAX_RELATIONSHIPS = positiveIntEnv('GRAPH_MAX_RELATIONSHIPS', 360000);
+// In-memory chunk cache for keyword search / page reads.
+export const CHUNK_CACHE_MAX_USERS = positiveIntEnv('CHUNK_CACHE_MAX_USERS', 50);
+export const CHUNK_CACHE_MAX_MB = positiveIntEnv('CHUNK_CACHE_MAX_MB', 200);
+export const CHUNK_CACHE_TTL_MINUTES = positiveIntEnv('CHUNK_CACHE_TTL_MINUTES', 15);
+// Failed uploads keep their file for "Retry" this long.
+export const FAILED_UPLOAD_RETENTION_DAYS = positiveIntEnv('FAILED_UPLOAD_RETENTION_DAYS', 7);
 
 export const INDEX_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,43}[a-z0-9])?$/;
 
@@ -49,6 +75,24 @@ export function getIndexName() {
         );
     }
     return indexName;
+}
+
+export const DEFAULT_SHARED_INDEX_NAME = 'rag-shared';
+
+/**
+ * The single Pinecone index used by the web app. Every user's vectors live in
+ * their own namespace inside it (Pinecone limits how many indexes a project
+ * may have, so one index per user does not scale).
+ */
+export function getSharedIndexName() {
+    const name = process.env.PINECONE_INDEX_NAME?.trim() || DEFAULT_SHARED_INDEX_NAME;
+    if (!INDEX_NAME_PATTERN.test(name)) {
+        throw new Error(
+            `PINECONE_INDEX_NAME "${name}" is invalid. Use 1-45 lowercase letters, ` +
+            'digits, or hyphens, starting and ending with a letter or digit.'
+        );
+    }
+    return name;
 }
 
 export function getScoreThreshold() {
@@ -79,7 +123,14 @@ const EXPLICIT_DIMENSION = process.env.EMBEDDING_DIMENSION
     ? Number(process.env.EMBEDDING_DIMENSION)
     : null;
 
-export function createEmbeddingModel() {
+// Gemini embeddings are optimized differently for stored passages and for
+// search queries; using the matching task type on each side improves recall.
+const GEMINI_TASK_TYPES = { document: 'RETRIEVAL_DOCUMENT', query: 'RETRIEVAL_QUERY' };
+
+/**
+ * @param {{ purpose?: 'document' | 'query' }} [options]
+ */
+export function createEmbeddingModel({ purpose } = {}) {
     if (isOpenRouter) {
         return new OpenAIEmbeddings({
             apiKey: requireEnv('OPENROUTER_API_KEY'),
@@ -99,6 +150,7 @@ export function createEmbeddingModel() {
     return new GoogleGenerativeAIEmbeddings({
         apiKey: requireEnv('GEMINI_API_KEY'),
         model: EMBEDDING_MODEL,
+        ...(GEMINI_TASK_TYPES[purpose] ? { taskType: GEMINI_TASK_TYPES[purpose] } : {}),
         ...(EXPLICIT_DIMENSION ? { outputDimensionality: EXPLICIT_DIMENSION } : {}),
     });
 }

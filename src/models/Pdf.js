@@ -6,15 +6,27 @@ const pdfSchema = new mongoose.Schema({
     storedPath: { type: String, required: true },
     docName: { type: String },
     size: { type: Number, required: true },
-    status: { type: String, enum: ['uploading', 'indexing', 'indexed', 'failed'], default: 'uploading' },
+    // queued   -> waiting in the indexing queue
+    // indexing -> vectors being built, or (phase "graph") graph being built
+    // indexed  -> searchable (phase "graph-queued" while a graph build waits)
+    // failed   -> indexing failed; the file is kept for a while so it can be retried
+    status: { type: String, enum: ['uploading', 'queued', 'indexing', 'indexed', 'failed'], default: 'uploading' },
     phase: { type: String, default: '' },
     progress: { type: Number, default: 0 },
     error: { type: String },
+    // Non-fatal problem, e.g. an incomplete knowledge graph.
+    warning: { type: String },
     graphEnabled: { type: Boolean, default: false },
-    chunks: { type: [{ text: String, page: Number, pageEnd: Number }], default: [] },
+    // Whether a knowledge graph was requested for this upload.
+    graphRequested: { type: Boolean, default: false },
+    // Chunk text lives in the Chunk collection; this is just the count.
+    chunkCount: { type: Number, default: 0 },
+    // Per-user key: Pinecone namespace in the shared index and Neo4j indexName.
     indexName: { type: String, required: true },
     uploadedAt: { type: Date, default: Date.now },
     pageCount: { type: Number, default: 0 },
 }, { timestamps: true });
+
+pdfSchema.index({ userId: 1, status: 1 });
 
 export const Pdf = mongoose.model('Pdf', pdfSchema);

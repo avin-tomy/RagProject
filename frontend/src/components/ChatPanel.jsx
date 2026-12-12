@@ -3,16 +3,28 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useAuth } from '../context/AuthContext';
 
+// UI-only messages (greeting, errors, failed questions) are flagged `local`
+// and never sent to the model as conversation history.
+const GREETING = { role: 'assistant', content: 'Hi! Ask me anything about your indexed PDFs.', local: true };
+const MAX_HISTORY_SENT = 20;
+
+function conversationHistory(messages) {
+  return messages
+    .filter(m => !m.local && !(m.role === 'assistant' && m.content?.startsWith('Error: ')))
+    .slice(-MAX_HISTORY_SENT)
+    .map(({ role, content }) => ({ role, content }));
+}
+
 export default function ChatPanel({ selectedDocIds = [] }) {
   const { authFetch, user } = useAuth();
   const storageKey = user ? `rag_chat_${user.id}` : null;
   const [messages, setMessages] = useState(() => {
-    if (!storageKey) return [{ role: 'assistant', content: 'Hi! Ask me anything about your indexed PDFs.' }];
+    if (!storageKey) return [GREETING];
     try {
       const saved = localStorage.getItem(storageKey);
       if (saved) return JSON.parse(saved);
     } catch {}
-    return [{ role: 'assistant', content: 'Hi! Ask me anything about your indexed PDFs.' }];
+    return [GREETING];
   });
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -26,8 +38,7 @@ export default function ChatPanel({ selectedDocIds = [] }) {
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, busy]);
 
   const clearChat = () => {
-    const initial = [{ role: 'assistant', content: 'Hi! Ask me anything about your indexed PDFs.' }];
-    setMessages(initial);
+    setMessages([GREETING]);
     if (storageKey) localStorage.removeItem(storageKey);
   };
 
@@ -39,7 +50,7 @@ export default function ChatPanel({ selectedDocIds = [] }) {
     const changed = prev.join(',') !== selectedDocIds.join(',');
     prevDocsRef.current = selectedDocIds;
     if (changed && messages.length > 1) {
-      setMessages([{ role: 'assistant', content: 'Hi! Ask me anything about your indexed PDFs.' }]);
+      setMessages([GREETING]);
     }
   }, [selectedDocIds]);
 
@@ -56,14 +67,19 @@ export default function ChatPanel({ selectedDocIds = [] }) {
       const res = await authFetch('/api/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: q, history: next.slice(0, -1), documentIds: selectedDocIds.length ? selectedDocIds : undefined }),
+        body: JSON.stringify({ question: q, history: conversationHistory(messages), documentIds: selectedDocIds.length ? selectedDocIds : undefined }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Query failed');
-      setMessages(data.history || [...next, { role: 'assistant', content: data.answer }]);
+      // Append the answer instead of replacing the conversation with the
+      // server's copy, so earlier messages stay visible.
+      setMessages([...next, { role: 'assistant', content: data.answer }]);
     } catch (err) {
       setError(err.message);
-      setMessages(prev => [...prev, { role: 'assistant', content: `Error: ${err.message}` }]);
+      setMessages(prev => [
+        ...prev.map((m, i) => (i === prev.length - 1 && m.role === 'user' ? { ...m, local: true } : m)),
+        { role: 'assistant', content: `Error: ${err.message}`, local: true },
+      ]);
     } finally {
       setBusy(false);
     }

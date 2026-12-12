@@ -457,7 +457,19 @@ test('ensurePineconeIndex reuses an existing compatible index', async (t) => {
     assert.equal(createCalls, 0);
 });
 
-test('ensurePineconeIndex recreates an incompatible existing index', async (t) => {
+test('ensurePineconeIndex never deletes an incompatible shared index by default', async (t) => {
+    silenceConsole(t);
+    let deleteCalls = 0;
+    const pinecone = {
+        async describeIndex() { return { dimension: 768, metric: INDEX_METRIC }; },
+        async deleteIndex() { deleteCalls++; },
+        async createIndex() {},
+    };
+    await assert.rejects(() => ensurePineconeIndex(pinecone, 'rag-shared'), /dimension 768/);
+    assert.equal(deleteCalls, 0);
+});
+
+test('ensurePineconeIndex recreates an incompatible existing index when allowed (CLI)', async (t) => {
     silenceConsole(t);
     await withEnv({ PINECONE_CLOUD: '', PINECONE_REGION: '' }, async () => {
         let describeCalls = 0;
@@ -478,7 +490,7 @@ test('ensurePineconeIndex recreates an incompatible existing index', async (t) =
             async createIndex(args) { createArgs = args; created = true; },
         };
 
-        const result = await ensurePineconeIndex(pinecone, 'node-pdf-rag');
+        const result = await ensurePineconeIndex(pinecone, 'node-pdf-rag', { recreateIfIncompatible: true });
 
         assert.equal(result.dimension, EMBEDDING_DIMENSION);
         assert.equal(deleteCalls, 1);

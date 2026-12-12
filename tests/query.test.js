@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { RunnableLambda } from '@langchain/core/runnables';
 import { AIMessage } from '@langchain/core/messages';
 import { createChatSession, FALLBACK_ANSWER, needsRewrite, formatScoreRange } from '../src/query.js';
+import { DEFAULT_TOP_K } from '../src/config.js';
 
 function silenceConsole(t) {
     const originals = {};
@@ -216,7 +217,7 @@ test('the first turn searches with the raw question and answers with context', a
 
     assert.equal(vectorStore.calls.length, 1);
     assert.equal(vectorStore.calls[0].query, 'What is Node.js?');
-    assert.equal(vectorStore.calls[0].topK, 4);
+    assert.equal(vectorStore.calls[0].topK, DEFAULT_TOP_K);
     assert.equal(calls.rewrite, 0);
     assert.equal(calls.answer, 1);
     assert.match(prompts.answer[0], /\[Page 3-5\]/);

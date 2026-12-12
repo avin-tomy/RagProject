@@ -1,11 +1,150 @@
 import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
+import neo4j from 'neo4j-driver';
 import * as graph from './graph.js';
 import { pageRange } from './utils/pageRange.js';
 import { formatScoreRange } from './utils/scoreRange.js';
 import { normalizeName } from './utils/normalize.js';
+import { withRetry } from './retry.js';
+import { reciprocalRankFusion } from './chunkStore.js';
 
-export function createSearchTool(vectorStore, { scoreThreshold, defaultTopK = 10, documentFilter = null, documents = [] } = {}) {
+// ---------------------------------------------------------------------------
+// Document scoping
+// ---------------------------------------------------------------------------
+
+function stripPdf(n) {
+    return n.endsWith('pdf') ? n.slice(0, -3) : n;
+}
+
+/**
+ * Resolve a document name given by the model to one of the allowed documents.
+ * Returns { doc } or { error }. Never silently falls back to "all documents",
+ * and never picks one of several equally plausible matches.
+ */
+export function resolveDocument(name, documents = []) {
+    const docs = documents || [];
+    const wanted = stripPdf(normalizeName(name));
+    if (!wanted) return { error: 'Empty document name.' };
+
+    const exact = docs.filter((d) => stripPdf(normalizeName(d.name)) === wanted
+        || String(d.documentId) === String(name).trim());
+    if (exact.length === 1) return { doc: exact[0] };
+
+    const partial = docs.filter((d) => {
+        const n = stripPdf(normalizeName(d.name));
+        return n && (n.includes(wanted) || wanted.includes(n));
+    });
+    if (partial.length === 1) return { doc: partial[0] };
+
+    const available = docs.map((d) => d.name).join(', ') || 'none';
+    if (partial.length > 1) {
+        return { error: `"${name}" matches several documents (${partial.map((d) => d.name).join(', ')}). Use the exact name.` };
+    }
+    return { error: `No document named "${name}" is available. Available documents: ${available}` };
+}
+
+/**
+ * Work out which documents a tool call may read.
+ * - `document` given: exactly that document (must be in the allowed set).
+ * - otherwise: every allowed document (the session's selection).
+ */
+function scopeFor(document, { documents = [], documentFilter = null } = {}) {
+    if (document) {
+        const { doc, error } = resolveDocument(document, documents);
+        if (error) return { error };
+        return {
+            documentIds: [String(doc.documentId)],
+            filter: { documentId: String(doc.documentId) },
+            label: doc.name,
+        };
+    }
+    const ids = (documents || []).map((d) => String(d.documentId)).filter(Boolean);
+    return {
+        documentIds: ids.length ? ids : null,
+        filter: documentFilter || null,
+        label: null,
+    };
+}
+
+function sourceName(meta = {}, documents = []) {
+    const byId = (documents || []).find((d) => String(d.documentId) === String(meta.documentId));
+    return byId?.name ?? meta.source ?? 'doc';
+}
+
+function chunkIndexFromId(id) {
+    const m = /-(\d+)$/.exec(String(id ?? ''));
+    return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+}
+
+function vectorDocToHit(doc, score, documents) {
+    const documentId = doc.metadata?.documentId ?? '';
+    return {
+        id: doc.id ?? `${documentId}::${String(doc.pageContent).slice(0, 80)}`,
+        documentId,
+        source: sourceName(doc.metadata, documents),
+        text: doc.pageContent,
+        page: doc.metadata?.page,
+        pageEnd: doc.metadata?.pageEnd,
+        score,
+    };
+}
+
+function hitLabel(hit) {
+    const range = pageRange({ metadata: { page: hit.page, pageEnd: hit.pageEnd } }) ?? 'unknown';
+    return `[Page ${range} | ${hit.source}]`;
+}
+
+function formatHits(hits) {
+    return hits.map((h) => `${hitLabel(h)}\n${h.text}`).join('\n\n---\n\n');
+}
+
+async function searchVectors(vectorStore, query, k, filter) {
+    const result = await withRetry(
+        () => vectorStore.similaritySearchWithScore(query, k, filter || undefined),
+        { label: 'Vector search', maxAttempts: 3, baseDelayMs: 500 }
+    );
+    if (!result.ok) throw new Error(`Vector search failed: ${result.message}`);
+    return result.value ?? [];
+}
+
+/**
+ * Chunks covering one page, in reading order. Prefers the persisted chunk
+ * store (exact, ordered). Falls back to a metadata-filtered vector query and
+ * sorts the result by chunk index.
+ */
+async function loadPageHits({ page, scope, vectorStore, chunkStore, documents, limit = 50 }) {
+    if (chunkStore && await chunkStore.hasChunks(scope.documentIds)) {
+        const stored = await chunkStore.getPageChunks({ page, documentIds: scope.documentIds });
+        // Older PDFs may have no stored chunks; fall through to the vectors.
+        if (stored.length) return stored.slice(0, limit);
+    }
+
+    const pageFilter = {
+        $or: [
+            { page },
+            { pageEnd: page },
+            { $and: [{ page: { $lt: page } }, { pageEnd: { $gt: page } }] },
+        ],
+    };
+    const filter = scope.filter ? { $and: [scope.filter, pageFilter] } : pageFilter;
+    const results = await searchVectors(vectorStore, `page ${page}`, limit, filter);
+    return results
+        .map(([doc, score]) => vectorDocToHit(doc, score, documents))
+        .sort((a, b) => String(a.documentId).localeCompare(String(b.documentId))
+            || chunkIndexFromId(a.id) - chunkIndexFromId(b.id));
+}
+
+// ---------------------------------------------------------------------------
+// Retrieval tools
+// ---------------------------------------------------------------------------
+
+export function createSearchTool(vectorStore, {
+    scoreThreshold,
+    defaultTopK = 6,
+    documentFilter = null,
+    documents = [],
+    chunkStore = null,
+} = {}) {
     const docNames = (documents || []).map((d) => d.name).join(', ') || 'none';
     return tool(
         async ({ query, topK, document }) => {
@@ -15,63 +154,65 @@ export function createSearchTool(vectorStore, { scoreThreshold, defaultTopK = 10
             }
             const k = Math.min(Math.max(topK ?? defaultTopK, 1), 20);
 
-            let filter = documentFilter ? { ...documentFilter } : null;
-            if (document) {
-                const norm = normalizeName;
-                const dn = norm(document);
-                const matched = (documents || []).find((d) => {
-                    const n = norm(d.name);
-                    return n === dn || n.includes(dn) || dn.includes(n);
-                });
-                if (matched) {
-                    filter = { documentId: matched.documentId };
-                    console.log(`Searching in document: "${matched.name}"`);
+            const scope = scopeFor(document, { documents, documentFilter });
+            if (scope.error) {
+                return JSON.stringify({ query: q, error: scope.error, context: '', pages: [], count: 0 });
+            }
+            if (scope.label) console.log(`Searching in document: "${scope.label}"`);
+            console.log(`Searching the index for: "${q}" (top ${k})...` + (scope.filter ? ` [filter: ${JSON.stringify(scope.filter)}]` : ''));
+
+            const results = await searchVectors(vectorStore, q, k, scope.filter);
+            const denseHits = results
+                .filter(([, score]) => score >= scoreThreshold)
+                .map(([doc, score]) => vectorDocToHit(doc, score, documents));
+
+            // Hybrid retrieval: exact-term keyword matches complement dense
+            // similarity (identifiers, ratios, amounts, clause numbers).
+            let keywordHits = [];
+            if (chunkStore) {
+                try {
+                    keywordHits = await chunkStore.keywordSearch({ query: q, k, documentIds: scope.documentIds });
+                } catch (err) {
+                    console.warn('Keyword search failed:', err.message);
                 }
             }
+            const hits = keywordHits.length
+                ? reciprocalRankFusion([denseHits, keywordHits], { limit: k })
+                : denseHits;
 
-            console.log(`Searching the index for: "${q}" (top ${k})...` + (filter ? ` [filter: ${JSON.stringify(filter)}]` : ''));
-
-            let results = await vectorStore.similaritySearchWithScore(q, k, filter || undefined);
-            const docs = results
-                .filter(([, score]) => score >= scoreThreshold)
-                .map(([doc]) => doc);
-
-            const pages = [...new Set(docs.map(pageRange).filter(Boolean))];
+            const pages = [...new Set(hits.map((h) => pageRange({ metadata: h })).filter(Boolean))];
             const scoreRange = formatScoreRange(results.map(([, score]) => score));
 
             console.log(
-                `  Retrieved ${results.length} chunks; kept ${docs.length} above the ` +
+                `  Retrieved ${results.length} chunks; kept ${denseHits.length} above the ` +
                 `${scoreThreshold} threshold` +
+                (keywordHits.length ? `, ${keywordHits.length} keyword matches` : '') +
                 (scoreRange ? ` (scores ${scoreRange})` : '') +
                 (pages.length ? ` (page(s): ${pages.join(', ')})` : '')
             );
 
-            if (docs.length === 0) {
+            if (hits.length === 0) {
                 return JSON.stringify({ query: q, context: '', pages: [], scoreRange, count: 0 });
             }
 
-            const context = docs
-                .map((doc) => `[Page ${pageRange(doc) ?? 'unknown'} | ${doc.metadata?.source ?? 'doc'}]\n${doc.pageContent}`)
-                .join('\n\n---\n\n');
-
-            return JSON.stringify({ query: q, context, pages, scoreRange, count: docs.length });
+            return JSON.stringify({ query: q, context: formatHits(hits), pages, scoreRange, count: hits.length });
         },
         {
             name: 'search_documents',
             description:
-                'Search the indexed PDF documentation for passages relevant to a query. ' +
-                'Use this for any factual question about the document. For complex or relational questions, ' +
+                'Search the indexed PDF documents for passages relevant to a query (semantic + keyword). ' +
+                'Use this for any factual question about the documents. For complex or relational questions, ' +
                 'decompose into focused sub-queries and call this tool several times (in parallel when independent). ' +
-                'Prefer specific standalone search phrases. Do not repeat the same query; vary phrasing for different aspects. ' +
-                'Do not give up after one search: if results are partial, try broader or differently worded queries, ' +
-                'or fetch the full page with get_page_content. ' +
-                `Available documents: ${docNames}. Pass a "document" param to search a specific one.`,
+                'Prefer specific standalone search phrases and include exact terms (names, codes, figures) when known. ' +
+                'Do not repeat the same query; vary phrasing for different aspects. ' +
+                'If results are partial, try broader or differently worded queries, or fetch the full page with get_page_content. ' +
+                `Available documents: ${docNames}. Pass "document" to search only one of them.`,
             schema: z.object({
                 query: z.string().describe('A focused, standalone search query'),
                 topK: z.number().int().min(1).max(20).optional()
-                    .describe('Number of chunks to retrieve for THIS search. Choose independently per query: 4-6 for straightforward facts, larger only when broader coverage is needed. Defaults to 4 if omitted.'),
+                    .describe(`Number of chunks to retrieve for THIS search: 4-6 for a single fact, 8-12 for broader coverage. Defaults to ${defaultTopK}.`),
                 document: z.string().optional()
-                    .describe(`Restrict search to a specific document by name. Available: ${docNames}`),
+                    .describe(`Restrict search to one document by its exact name. Available: ${docNames}`),
             }),
         }
     );
@@ -84,14 +225,14 @@ export function createDocumentListTool(documents = []) {
                 return JSON.stringify({ documents: [], message: 'No documents indexed.' });
             }
             return JSON.stringify({
-                documents: documents.map((d) => ({ name: d.name, id: d.documentId })),
+                documents: documents.map((d) => ({ name: d.name, id: d.documentId, pages: d.pageCount || undefined })),
                 count: documents.length,
             });
         },
         {
             name: 'list_documents',
             description:
-                'List all indexed documents (PDFs) available for search. Use this to discover ' +
+                'List all documents (PDFs) available for search. Use this to discover ' +
                 'document names, then pass the exact name to search_documents or get_page_content ' +
                 'via the "document" parameter to search a specific document.',
             schema: z.object({}),
@@ -99,77 +240,247 @@ export function createDocumentListTool(documents = []) {
     );
 }
 
-const WRITE_KEYWORDS = /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|CALL\s+db\.|LOAD\s+CSV|FOREACH)\b/i;
-
-export function createGraphTool(indexName) {
+export function createPageContentTool(vectorStore, { documentFilter = null, documents = [], chunkStore = null } = {}) {
+    const docNames = (documents || []).map((d) => d.name).join(', ');
     return tool(
-        async ({ cypher, params }) => {
-            if (!graph.getDriver()) {
-                return JSON.stringify({ error: 'Graph database not configured' });
+        async ({ page, topK, document }) => {
+            const scope = scopeFor(document, { documents, documentFilter });
+            if (scope.error) {
+                return JSON.stringify({ page, error: scope.error, content: '', chunks: 0 });
             }
-            if (WRITE_KEYWORDS.test(cypher)) {
-                return JSON.stringify({ error: 'Only read queries are allowed' });
+            console.log(`Fetching content for page ${page}${scope.label ? ` of "${scope.label}"` : ''}...`);
+
+            const hits = await loadPageHits({
+                page, scope, vectorStore, chunkStore, documents, limit: topK ?? 50,
+            });
+            if (hits.length === 0) {
+                return JSON.stringify({ page, content: '', chunks: 0, message: 'No content found for this page.' });
             }
-            let parsedParams = {};
-            if (params) {
-                try { parsedParams = JSON.parse(params); } catch { parsedParams = {}; }
-            }
-            console.log('Querying graph:', cypher.slice(0, 120));
-            const res = await graph.queryGraph(indexName, cypher, parsedParams);
-            return JSON.stringify(res);
+            const sources = [...new Set(hits.map((h) => h.source))];
+            const pages = [...new Set(hits.map((h) => pageRange({ metadata: h })).filter(Boolean))];
+            return JSON.stringify({ page, content: formatHits(hits), pages, sources, chunks: hits.length });
         },
         {
-            name: 'query_graph',
+            name: 'get_page_content',
             description:
-                'Query the knowledge graph of the indexed document using Cypher (read-only). ' +
-                'Use for relationship/traversal questions (e.g. prerequisites, dependencies, ' +
-                'what builds on X, list all entities of a type, how concepts connect). ' +
-                'Nodes: Document, Chunk, Entity (each has indexName). Edges: PART_OF, MENTIONS, RELATES_TO (type property). ' +
-                'Always filter by indexName: $indexName is provided as a parameter. Example: ' +
-                'MATCH (e:Entity {indexName:$indexName})-[:RELATES_TO]->(r) RETURN e.name, r.name LIMIT 20',
+                'Retrieve the full text of a specific page, in reading order. ' +
+                'Use this when the user asks about a specific page, when search snippets are fragmented, ' +
+                'or when a passage references another page/section/table. ' +
+                'When several documents are available, pass "document" to avoid mixing pages from different files. ' +
+                (docNames ? `Available documents: ${docNames}.` : ''),
             schema: z.object({
-                cypher: z.string().describe('A read-only Cypher query'),
-                params: z.string().optional().describe('JSON string of query parameters (default "{}")'),
+                page: z.number().int().min(1).describe('The page number to retrieve'),
+                topK: z.number().int().min(1).max(50).optional().describe('Max chunks to fetch (default 50)'),
+                document: z.string().optional().describe('Restrict to a specific document by name'),
             }),
         }
     );
 }
 
-export function createCompareDocumentsTool(indexName) {
+const NUMBER_TOKEN = /(?:^|\s)[-(]?(?:Rs\.?|₹|\$|€)?\s?\d[\d,]*(?:\.\d+)?%?\)?(?=\s|$)/g;
+
+export function findTableLines(text) {
+    return String(text || '').split('\n').filter((line) => {
+        const t = line.trim();
+        if (t.length < 6) return false;
+        if (/\t|\s{2,}|\s\|\s/.test(t)) return true;
+        return (t.match(NUMBER_TOKEN) || []).length >= 3;
+    });
+}
+
+export function createExtractTablesTool(vectorStore, { documentFilter = null, documents = [], chunkStore = null } = {}) {
+    return tool(
+        async ({ page, document }) => {
+            const scope = scopeFor(document, { documents, documentFilter });
+            if (scope.error) {
+                return JSON.stringify({ page, error: scope.error, content: '', hasTables: false });
+            }
+            console.log(`Extracting tables from page ${page}...`);
+            const hits = await loadPageHits({ page, scope, vectorStore, chunkStore, documents });
+            if (hits.length === 0) {
+                return JSON.stringify({ page, content: '', tableLines: [], hasTables: false, message: 'No content found for this page.' });
+            }
+            const content = formatHits(hits);
+            const tableLines = findTableLines(hits.map((h) => h.text).join('\n'));
+            return JSON.stringify({
+                page,
+                content,
+                tableLines,
+                hasTables: tableLines.length > 0,
+                message: tableLines.length > 0
+                    ? `Found ${tableLines.length} table-like lines on page ${page}. Columns are separated by " | ". ` +
+                      'Read the full content to map each value to its row and column header.'
+                    : 'No table-like structures detected on this page; the full page content is included.',
+            });
+        },
+        {
+            name: 'extract_tables',
+            description:
+                'Get the tabular data (fee schedules, rate cards, financial indicators, rating histories, thresholds) ' +
+                'on a specific page, with columns separated by " | ". ' +
+                'Use this when the user asks about tables, slabs, or structured data.',
+            schema: z.object({
+                page: z.number().int().min(1).describe('The page number to extract tables from'),
+                document: z.string().optional().describe('Restrict to a specific document by name'),
+            }),
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge-graph tools
+//
+// The model never writes Cypher. Every query below is fixed, parameterized,
+// scoped to the user's indexName and to the allowed documents, and runs in a
+// READ transaction with a timeout. Free-form Cypher could read other users'
+// data (no tenant isolation in a shared Neo4j database) and small models
+// frequently generated invalid queries.
+// ---------------------------------------------------------------------------
+
+const TRIPLE = `{from: startNode(r).name, relation: r.type, to: endNode(r).name, evidence: r.evidence}`;
+
+const GRAPH_OPERATIONS = {
+    entity_types: `
+        MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e:Entity {indexName:$indexName})
+        WHERE $docIds IS NULL OR c.documentId IN $docIds
+        RETURN e.type AS type, count(DISTINCT e) AS entities
+        ORDER BY entities DESC LIMIT $limit`,
+    relation_types: `
+        MATCH (:Entity {indexName:$indexName})-[r:RELATES_TO]->(:Entity {indexName:$indexName})
+        WHERE $docIds IS NULL OR r.documentId IN $docIds
+        RETURN r.type AS relation, count(*) AS count
+        ORDER BY count DESC LIMIT $limit`,
+    list_entities: `
+        MATCH (e:Entity {indexName:$indexName})
+        WHERE ($type IS NULL OR toLower(e.type) = toLower($type))
+          AND ($entity IS NULL OR toLower(e.name) CONTAINS toLower($entity))
+        OPTIONAL MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e)
+        WHERE $docIds IS NULL OR c.documentId IN $docIds
+        WITH e, collect(DISTINCT c.page) AS pages
+        WHERE $docIds IS NULL OR size(pages) > 0
+        RETURN e.name AS name, e.type AS type, e.description AS description, pages[0..10] AS pages
+        ORDER BY size(pages) DESC, name LIMIT $limit`,
+    neighbors: (hops) => `
+        MATCH (a:Entity {indexName:$indexName})
+        WHERE toLower(a.name) CONTAINS toLower($entity)
+        WITH a LIMIT 5
+        MATCH (a)-[rels:RELATES_TO*1..${hops}]-(b:Entity {indexName:$indexName})
+        WHERE all(r IN rels WHERE ($docIds IS NULL OR r.documentId IN $docIds)
+                              AND ($relationType IS NULL OR r.type = $relationType))
+        RETURN DISTINCT [r IN rels | ${TRIPLE}] AS triples
+        LIMIT $limit`,
+    path: `
+        MATCH (a:Entity {indexName:$indexName}) WHERE toLower(a.name) CONTAINS toLower($entity)
+        MATCH (b:Entity {indexName:$indexName}) WHERE toLower(b.name) CONTAINS toLower($target) AND a <> b
+        WITH a, b LIMIT 25
+        MATCH p = shortestPath((a)-[:RELATES_TO*..4]-(b))
+        WHERE all(r IN relationships(p) WHERE $docIds IS NULL OR r.documentId IN $docIds)
+        RETURN [r IN relationships(p) | ${TRIPLE}] AS triples, length(p) AS hops
+        ORDER BY hops LIMIT $limit`,
+};
+
+function graphDocIds(documents) {
+    const ids = (documents || []).map((d) => String(d.documentId)).filter(Boolean);
+    return ids.length ? ids : null;
+}
+
+export function createGraphTool(indexName, { documents = [] } = {}) {
+    return tool(
+        async ({ operation, entity, target, type, relationType, hops, limit }) => {
+            if (!graph.getDriver()) {
+                return JSON.stringify({ error: 'Graph database not configured' });
+            }
+            const lim = Math.min(Math.max(Number(limit) || 25, 1), 100);
+            const params = {
+                docIds: graphDocIds(documents),
+                entity: entity?.trim() || null,
+                target: target?.trim() || null,
+                type: type?.trim() || null,
+                relationType: relationType?.trim() ? relationType.trim().toUpperCase().replace(/\s+/g, '_') : null,
+                limit: neo4j.int(lim),
+            };
+
+            let cypher;
+            if (operation === 'neighbors') {
+                if (!params.entity) return JSON.stringify({ error: '"entity" is required for neighbors' });
+                const h = Math.min(Math.max(Number(hops) || 1, 1), 3);
+                cypher = GRAPH_OPERATIONS.neighbors(h);
+            } else if (operation === 'path') {
+                if (!params.entity || !params.target) {
+                    return JSON.stringify({ error: '"entity" and "target" are required for path' });
+                }
+                cypher = GRAPH_OPERATIONS.path;
+            } else {
+                cypher = GRAPH_OPERATIONS[operation];
+            }
+            if (!cypher) return JSON.stringify({ error: `Unknown operation "${operation}"` });
+
+            console.log(`Querying graph: ${operation}`, params.entity ?? '', params.target ?? '');
+            const res = await graph.queryGraph(indexName, cypher, params);
+            return JSON.stringify({ operation, ...res });
+        },
+        {
+            name: 'query_graph',
+            description:
+                'Query the knowledge graph (entities and relations extracted from the documents). ' +
+                'Operations: ' +
+                '"neighbors" (entity, optional relationType, hops 1-3): relations around an entity, including multi-hop chains; ' +
+                '"path" (entity, target): how two entities are connected; ' +
+                '"list_entities" (optional type, optional entity name filter): entities with the pages that mention them; ' +
+                '"entity_types" / "relation_types": what kinds of entities and relations exist. ' +
+                'Entity names match case-insensitively by substring. Verify important facts with search_documents.',
+            schema: z.object({
+                operation: z.enum(['neighbors', 'path', 'list_entities', 'entity_types', 'relation_types']),
+                entity: z.string().optional().describe('Entity name (or part of it)'),
+                target: z.string().optional().describe('Second entity name, for "path"'),
+                type: z.string().optional().describe('Entity type filter, for "list_entities"'),
+                relationType: z.string().optional().describe('Relation label filter, e.g. USES, PREREQUISITE'),
+                hops: z.number().int().min(1).max(3).optional().describe('Traversal depth for "neighbors" (default 1)'),
+                limit: z.number().int().min(1).max(100).optional().describe('Max rows (default 25)'),
+            }),
+        }
+    );
+}
+
+export function createCompareDocumentsTool(indexName, { documents = [] } = {}) {
     return tool(
         async () => {
             if (!graph.getDriver()) return JSON.stringify({ error: 'Graph not configured' });
-            const docs = await graph.listDocuments(indexName);
-            const shared = await graph.findSharedEntities(indexName);
+            const docIds = graphDocIds(documents);
+            const docs = await graph.listDocuments(indexName, docIds);
+            const shared = await graph.findSharedEntities(indexName, docIds);
+            const nameFor = (id) => (documents || []).find((d) => String(d.documentId) === String(id))?.name ?? id;
             const lines = [];
-            lines.push(`Documents in index (${docs.length}):`);
-            for (const d of docs) {
-                lines.push(`  - ${d.name}${d.documentId ? ` (id: ${d.documentId})` : ''}`);
-            }
+            lines.push(`Documents in the knowledge graph (${docs.length}):`);
+            for (const d of docs) lines.push(`  - ${nameFor(d.documentId) || d.name}`);
             lines.push('');
             if (shared.length === 0) {
-                lines.push('No shared entities found across documents — they appear unrelated.');
+                lines.push('No shared entities found across documents in the knowledge graph.');
             } else {
                 lines.push(`Shared entities across documents (${shared.length}):`);
                 for (const e of shared) {
-                    lines.push(`  - ${e.name} (${e.type}) — appears in ${e.docCount} documents`);
+                    lines.push(`  - ${e.name} (${e.type}) — in ${e.docs.map(nameFor).join(', ')}`);
                 }
             }
-            return JSON.stringify({ summary: lines.join('\n'), documents: docs, sharedEntities: shared });
+            return JSON.stringify({
+                summary: lines.join('\n'),
+                documents: docs.map((d) => ({ name: nameFor(d.documentId) || d.name, documentId: d.documentId })),
+                sharedEntities: shared.map((e) => ({ ...e, docs: e.docs.map(nameFor) })),
+                count: docs.length,
+            });
         },
         {
             name: 'compare_documents',
             description:
-                'Compare all indexed documents and find shared entities/concepts across them. ' +
-                'Use this for questions like "Are these documents related?", "What do they have in common?", ' +
-                '"Compare document A and B", or "Which concepts appear in multiple documents?". ' +
-                'Returns the list of documents and entities shared between them.',
+                'Find entities/concepts shared across the available documents (from the knowledge graph). ' +
+                'Use for "Are these documents related?", "What do they have in common?" or "Which concepts appear in several documents?". ' +
+                'For comparing specific facts, also search each document with search_documents.',
             schema: z.object({}),
         }
     );
 }
 
-export function createRelatedEntitiesTool(indexName) {
+export function createRelatedEntitiesTool(indexName, { documents = [] } = {}) {
     return tool(
         async ({ entity, relationType }) => {
             if (!graph.getDriver()) {
@@ -179,36 +490,49 @@ export function createRelatedEntitiesTool(indexName) {
             if (!name) {
                 return JSON.stringify({ error: 'entity is required' });
             }
-            const cypher = relationType
-                ? `MATCH (a:Entity {indexName:$indexName})-[r:RELATES_TO {type:$relType}]->(b:Entity {indexName:$indexName})
-                   WHERE toLower(a.name) CONTAINS toLower($entity)
-                   RETURN a.name AS from, r.type AS relation, b.name AS to, r.evidence AS evidence
-                   LIMIT 50`
-                : `MATCH (a:Entity {indexName:$indexName})-[r:RELATES_TO]->(b:Entity {indexName:$indexName})
-                   WHERE toLower(a.name) CONTAINS toLower($entity)
-                   RETURN a.name AS from, r.type AS relation, b.name AS to, r.evidence AS evidence
-                   LIMIT 50`;
-            const params = relationType ? { entity: name, relType: relationType } : { entity: name };
+            const params = {
+                entity: name,
+                relType: relationType?.trim() ? relationType.trim().toUpperCase().replace(/\s+/g, '_') : null,
+                docIds: graphDocIds(documents),
+            };
             console.log('Querying related entities for:', name);
-            const relRes = await graph.queryGraph(indexName, cypher, params);
-            const chunksCypher = `MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e:Entity {indexName:$indexName})
-                                 WHERE toLower(e.name) CONTAINS toLower($entity)
-                                 RETURN c.id AS chunkId, c.page AS page, c.pageEnd AS pageEnd, c.text AS text
-                                 LIMIT 20`;
-            const chunkRes = await graph.queryGraph(indexName, chunksCypher, { entity: name });
+            const relRes = await graph.queryGraph(indexName,
+                `MATCH (a:Entity {indexName:$indexName})-[r:RELATES_TO]-(b:Entity {indexName:$indexName})
+                 WHERE toLower(a.name) CONTAINS toLower($entity)
+                   AND ($relType IS NULL OR r.type = $relType)
+                   AND ($docIds IS NULL OR r.documentId IN $docIds)
+                 RETURN DISTINCT startNode(r).name AS from, r.type AS relation, endNode(r).name AS to, r.evidence AS evidence
+                 LIMIT 50`,
+                params);
+            const chunkRes = await graph.queryGraph(indexName,
+                `MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e:Entity {indexName:$indexName})
+                 WHERE toLower(e.name) CONTAINS toLower($entity)
+                   AND ($docIds IS NULL OR c.documentId IN $docIds)
+                 RETURN DISTINCT c.documentId AS documentId, c.page AS page, c.pageEnd AS pageEnd, c.text AS text, c.index AS idx
+                 ORDER BY documentId, idx
+                 LIMIT 20`,
+                params);
+            const chunks = (chunkRes.records || []).map((c) => ({
+                source: sourceName({ documentId: c.documentId }, documents),
+                page: c.page,
+                pageEnd: c.pageEnd ?? undefined,
+                text: c.text,
+            }));
+            const relations = relRes.records || [];
             return JSON.stringify({
                 entity: name,
-                relations: relRes.records || [],
-                chunks: chunkRes.records || [],
+                relations,
+                context: chunks.length ? formatHits(chunks) : '',
+                count: relations.length + chunks.length,
             });
         },
         {
             name: 'get_related_entities',
             description:
-                'Find entities related to a given entity/concept and the chunks that mention it. ' +
-                'Use for relationship/traversal questions ("what connects to X", "prerequisites of X", ' +
-                '"what builds on X", "how is X related to Y"). Returns related entities with relation ' +
-                'types and evidence, plus the source chunks. Optionally filter by relationType.',
+                'Find entities related to a given entity/concept (incoming and outgoing relations, with evidence) ' +
+                'plus the source passages that mention it, labelled with page and document. ' +
+                'Use for relationship questions ("what connects to X", "prerequisites of X", "what depends on X"). ' +
+                'Optionally filter by relationType.',
             schema: z.object({
                 entity: z.string().describe('The entity or concept name to explore'),
                 relationType: z.string().optional().describe('Optional relation type filter (e.g. PREREQUISITE, USES)'),
@@ -217,118 +541,93 @@ export function createRelatedEntitiesTool(indexName) {
     );
 }
 
-export function createPageContentTool(vectorStore, { scoreThreshold, documentFilter = null, documents = [] } = {}) {
-    return tool(
-        async ({ page, topK, document }) => {
-            const docs = documents || [];
-            const k = topK ?? 20;
-            console.log(`Fetching content for page ${page}...`);
+const MATH_NAMES = [
+    'abs', 'pow', 'sqrt', 'cbrt', 'exp', 'log', 'log10', 'log2', 'round', 'floor',
+    'ceil', 'trunc', 'min', 'max', 'sign', 'PI', 'E',
+];
+const MATH_FUNCTIONS = MATH_NAMES.filter((n) => n !== 'PI' && n !== 'E');
 
-            const pageFilter = { $or: [{ page }, { pageEnd: page }] };
-            let filter = documentFilter ? { $and: [documentFilter, pageFilter] } : pageFilter;
-            if (document) {
-                const norm = normalizeName;
-                const dn = norm(document);
-                const matched = docs.find((d) => {
-                    const n = norm(d.name);
-                    return n === dn || n.includes(dn) || dn.includes(n);
-                });
-                if (matched) {
-                    filter = { $and: [filter, { documentId: matched.documentId }] };
-                    console.log(`Fetching page ${page} from document: "${matched.name}"`);
-                }
-            }
+/**
+ * Turn the arithmetic an LLM typically writes into a safe JavaScript expression.
+ *
+ * - `^` means "power" in ordinary math notation but XOR in JavaScript, which
+ *   silently produced wrong compound-interest results. It becomes `**`.
+ * - `12%` (a percentage) becomes `(12/100)`; `a % b` stays a remainder.
+ * - Thousands separators (`1,541`) would otherwise invoke the comma operator
+ *   and silently return the last operand, so they are removed outside of
+ *   function arguments, and any other top-level comma is rejected.
+ * - Bare `pow(...)`, `sqrt(...)` etc. are mapped onto `Math`.
+ *
+ * Returns { expression } or { error }.
+ */
+export function normalizeExpression(input) {
+    let expr = String(input ?? '').trim();
+    if (!expr) return { error: 'Empty expression' };
 
-            let results = await vectorStore.similaritySearchWithScore('content', k, filter);
-            const pageDocs = results.map(([doc]) => doc);
-            if (pageDocs.length === 0) {
-                return JSON.stringify({ page, content: '', message: 'No content found for this page.' });
-            }
-            const content = pageDocs.map((d) => d.pageContent).join('\n\n---\n\n');
-            const pages = [...new Set(pageDocs.map(pageRange).filter(Boolean))];
-            return JSON.stringify({ page, content, pages, chunks: pageDocs.length });
-        },
-        {
-            name: 'get_page_content',
-            description:
-                'Retrieve the full text content of a specific page number from the indexed document. ' +
-                'Use this when the user asks to see, read, or show a specific page, when search snippets ' +
-                'are fragmented, or when a passage references another page/section/table. ' +
-                'Also use it to gather complete context for relational questions that span multiple pages. ' +
-                (documents.length ? `Available documents: ${documents.map((d) => d.name).join(', ')}.` : ''),
-            schema: z.object({
-                page: z.number().int().min(1).describe('The page number to retrieve'),
-                topK: z.number().int().min(1).max(50).optional().describe('Max chunks to fetch (default 20)'),
-                document: z.string().optional().describe('Restrict to a specific document by name'),
-            }),
+    expr = expr
+        .replace(/[×xX](?=\s*[\d(])/g, (m, offset, s) => (/[\d)\s]$/.test(s.slice(0, offset)) ? '*' : m))
+        .replace(/÷/g, '/')
+        .replace(/−/g, '-')
+        .replace(/\^/g, '**');
+
+    // Map bare function names (pow, sqrt, ...) onto Math.
+    const bare = new RegExp(`(^|[^.\\w])(${MATH_FUNCTIONS.join('|')})\\s*\\(`, 'g');
+    expr = expr.replace(bare, (_, pre, name) => `${pre}Math.${name}(`);
+
+    // Percent literals: "12%" or "12 %" not followed by an operand.
+    expr = expr.replace(/(\d+(?:\.\d+)?)\s*%(?!\s*[\d(.])/g, '($1/100)');
+
+    // Remove thousands separators outside function-call arguments.
+    let out = '';
+    const parenStack = [];
+    for (let i = 0; i < expr.length; i++) {
+        const ch = expr[i];
+        if (ch === '(') {
+            parenStack.push(/[\w]$/.test(out) ? 'fn' : 'group');
+            out += ch;
+            continue;
         }
-    );
-}
-
-export function createExtractTablesTool(vectorStore, { documentFilter = null, documents = [] } = {}) {
-    return tool(
-        async ({ page, document }) => {
-            const docs = documents || [];
-            console.log(`Extracting tables from page ${page}...`);
-            const pageFilter = { $or: [{ page }, { pageEnd: page }] };
-            let filter = documentFilter ? { $and: [documentFilter, pageFilter] } : pageFilter;
-            if (document) {
-                const norm = normalizeName;
-                const dn = norm(document);
-                const matched = docs.find((d) => {
-                    const n = norm(d.name);
-                    return n === dn || n.includes(dn) || dn.includes(n);
-                });
-                if (matched) {
-                    filter = { $and: [filter, { documentId: matched.documentId }] };
-                }
-            }
-            const results = await vectorStore.similaritySearchWithScore('table', 20, filter);
-            const tableDocs = results.map(([doc]) => doc);
-            if (tableDocs.length === 0) {
-                return JSON.stringify({ page, tables: [], message: 'No content found for this page.' });
-            }
-            const content = tableDocs.map((d) => d.pageContent).join('\n\n---\n\n');
-            const tableLines = content.split('\n').filter((line) =>
-                /\s{2,}|\t|\|/.test(line) && line.trim().length > 10
-            );
-            return JSON.stringify({
-                page,
-                content,
-                tableLines,
-                hasTables: tableLines.length > 0,
-                message: tableLines.length > 0
-                    ? `Found ${tableLines.length} potential table lines on page ${page}.`
-                    : 'No table-like structures detected on this page.',
-            });
-        },
-        {
-            name: 'extract_tables',
-            description:
-                'Extract tabular data (fee schedules, rate cards, thresholds) from a specific page. ' +
-                'Use this when the user asks about tables, slabs, or structured data in the document.',
-            schema: z.object({
-                page: z.number().int().min(1).describe('The page number to extract tables from'),
-                document: z.string().optional().describe('Restrict to a specific document by name'),
-            }),
+        if (ch === ')') {
+            parenStack.pop();
+            out += ch;
+            continue;
         }
-    );
+        if (ch === ',') {
+            const inFunction = parenStack.includes('fn');
+            const groupedNumber = /(^|[^\d.])\d{1,3}(,\d{3})*$/.test(out) && /^\d{3}(?!\d)/.test(expr.slice(i + 1));
+            if (!inFunction && groupedNumber) continue; // thousands separator
+            if (!inFunction) {
+                return { error: 'Unexpected comma. Write numbers without thousands separators (e.g. 1541 not 1,541).' };
+            }
+        }
+        out += ch;
+    }
+
+    const stripped = out.replace(new RegExp(`Math\\.(${MATH_NAMES.join('|')})\\b`, 'g'), '');
+    if (/Math\./.test(stripped) || !/^[\d\s+\-*/().,%eE]*$/.test(stripped)) {
+        return { error: 'Invalid expression. Only numbers, + - * / ** ^ %, parentheses and Math functions are allowed.' };
+    }
+    return { expression: out };
 }
 
 export function createCalculatorTool() {
     return tool(
         async ({ expression }) => {
-            const cleaned = expression.replace(/Math\.\w+/g, '');
-            if (cleaned && !/^[\d\s+\-*/().,%^eE]+$/.test(cleaned)) {
-                return JSON.stringify({ error: 'Invalid expression. Only math operations are allowed.' });
+            const normalized = normalizeExpression(expression);
+            if (normalized.error) {
+                return JSON.stringify({ expression, error: normalized.error });
             }
             try {
-                const fn = new Function('Math', `"use strict"; return (${expression})`);
+                const fn = new Function('Math', `"use strict"; return (${normalized.expression})`);
                 const result = fn(Math);
-                if (!Number.isFinite(result)) {
+                if (typeof result !== 'number' || !Number.isFinite(result)) {
                     return JSON.stringify({ expression, error: 'Result is not a finite number' });
                 }
-                return JSON.stringify({ expression, result: Number(result.toFixed(6)) });
+                return JSON.stringify({
+                    expression,
+                    evaluated: normalized.expression,
+                    result: Number(result.toFixed(6)),
+                });
             } catch (err) {
                 return JSON.stringify({ expression, error: `Calculation failed: ${err.message}` });
             }
@@ -336,9 +635,11 @@ export function createCalculatorTool() {
         {
             name: 'calculate',
             description:
-                'Perform mathematical calculations (percentages, interest, EMI, fees, limits). ' +
-                'Use this for any numeric computation. Supports +, -, *, /, %, parentheses, and Math functions (sqrt, pow, etc.). ' +
-                'Example: "100000 * 0.12" or "Math.pow(1.085, 20) * 1000000".',
+                'Perform mathematical calculations (percentages, interest, EMI, fees, limits, growth rates). ' +
+                'Use this for any numeric computation. Supports + - * /, powers (** or ^), percentages ("12%" means 0.12), ' +
+                'parentheses, and Math functions (pow, sqrt, log, exp, round, min, max, abs). ' +
+                'Write numbers without thousands separators. ' +
+                'Example: "100000 * 12%" or "100000 * (1 + 0.085) ** 20".',
             schema: z.object({
                 expression: z.string().describe('A mathematical expression to evaluate'),
             }),

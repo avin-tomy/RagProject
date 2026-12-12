@@ -1,4 +1,5 @@
 import neo4j from 'neo4j-driver';
+import { GRAPH_MAX_NODES, GRAPH_MAX_RELATIONSHIPS } from './config.js';
 
 let driver = null;
 
@@ -130,17 +131,45 @@ export async function clearGraphDocument(indexName, documentId) {
     }
 }
 
+export const GRAPH_QUERY_TIMEOUT_MS = 15000;
+
+// Convert Neo4j values (Integers, Nodes, Relationships, Paths, nested
+// lists/maps) into plain JSON-friendly values.
+export function toPlain(v) {
+    if (v == null) return v;
+    if (neo4j.isInt(v)) return v.toNumber();
+    if (Array.isArray(v)) return v.map(toPlain);
+    if (typeof v !== 'object') return v;
+    if (v.segments && v.start && v.end) {
+        return v.segments.map((s) => ({
+            from: toPlain(s.start.properties?.name),
+            relation: toPlain(s.relationship.properties?.type ?? s.relationship.type),
+            to: toPlain(s.end.properties?.name),
+        }));
+    }
+    if (v.properties && (v.labels || v.type)) return toPlain(v.properties);
+    const out = {};
+    for (const [k, val] of Object.entries(v)) out[k] = toPlain(val);
+    return out;
+}
+
+/**
+ * Run a parameterized query in a READ transaction (writes are rejected by the
+ * server, not by a keyword regex) with a timeout. `indexName` is always bound.
+ * Only call this with Cypher written in this codebase — never with
+ * model-generated Cypher, which cannot be tenant-scoped safely.
+ */
 export async function queryGraph(indexName, cypher, params = {}) {
     if (!driver) return { records: [], summary: 'Graph not configured' };
-    const session = driver.session();
+    const session = driver.session({ defaultAccessMode: neo4j.session.READ });
     try {
-        const result = await session.run(cypher, { ...params, indexName });
+        const result = await session.executeRead(
+            (tx) => tx.run(cypher, { ...params, indexName }),
+            { timeout: GRAPH_QUERY_TIMEOUT_MS }
+        );
         const records = result.records.map((r) => {
             const obj = {};
-            r.keys.forEach((k) => {
-                const v = r.get(k);
-                obj[k] = neo4j.isInt(v) ? v.toNumber() : (v && v.properties ? v.properties : v);
-            });
+            r.keys.forEach((k) => { obj[k] = toPlain(r.get(k)); });
             return obj;
         });
         return { records, count: records.length };
@@ -149,14 +178,15 @@ export async function queryGraph(indexName, cypher, params = {}) {
     }
 }
 
-export async function listDocuments(indexName) {
+export async function listDocuments(indexName, documentIds = null) {
     if (!driver) return [];
-    const session = driver.session();
+    const session = driver.session({ defaultAccessMode: neo4j.session.READ });
     try {
         const r = await session.run(
             `MATCH (d:Document {indexName: $indexName})
+             WHERE $docIds IS NULL OR d.documentId IN $docIds
              RETURN d.name AS name, d.documentId AS documentId, d.pageCount AS pageCount`,
-            { indexName }
+            { indexName, docIds: documentIds }
         );
         return r.records.map((rec) => ({
             name: rec.get('name'),
@@ -168,18 +198,19 @@ export async function listDocuments(indexName) {
     }
 }
 
-export async function findSharedEntities(indexName) {
+export async function findSharedEntities(indexName, documentIds = null) {
     if (!driver) return [];
-    const session = driver.session();
+    const session = driver.session({ defaultAccessMode: neo4j.session.READ });
     try {
         const r = await session.run(
-            `MATCH (c:Chunk {indexName: $indexName})-[:MENTIONS]->(e:Entity)
+            `MATCH (c:Chunk {indexName: $indexName})-[:MENTIONS]->(e:Entity {indexName: $indexName})
+             WHERE $docIds IS NULL OR c.documentId IN $docIds
              WITH e, collect(DISTINCT c.documentId) AS docs
              WHERE size(docs) > 1
              RETURN e.name AS name, e.type AS type, docs
              ORDER BY size(docs) DESC
              LIMIT 40`,
-            { indexName }
+            { indexName, docIds: documentIds }
         );
         return r.records.map((rec) => ({
             name: rec.get('name'),
@@ -191,6 +222,49 @@ export async function findSharedEntities(indexName) {
         await session.close();
     }
 }
+/**
+ * Whether the database has room for another graph. Neo4j Aura has hard
+ * node/relationship limits per instance; all users share one instance.
+ */
+export async function checkCapacity({
+    maxNodes = GRAPH_MAX_NODES,
+    maxRelationships = GRAPH_MAX_RELATIONSHIPS,
+} = {}) {
+    if (!driver) return { ok: false, message: 'Neo4j is not configured' };
+    const session = driver.session({ defaultAccessMode: neo4j.session.READ });
+    try {
+        const nodes = toPlain((await session.run('MATCH (n) RETURN count(n) AS c')).records[0].get('c'));
+        const relationships = toPlain((await session.run('MATCH ()-[r]->() RETURN count(r) AS c')).records[0].get('c'));
+        const ok = nodes < maxNodes && relationships < maxRelationships;
+        return {
+            ok,
+            nodes,
+            relationships,
+            message: ok ? '' :
+                `Knowledge graph storage is full (${nodes} nodes, ${relationships} relationships; ` +
+                `limits ${maxNodes}/${maxRelationships}). The PDF is still searchable without a graph.`,
+        };
+    } finally {
+        await session.close();
+    }
+}
+
+// Existing entity names/types in this index, used to merge new mentions with
+// entities extracted from other documents.
+export async function listEntityKeys(indexName) {
+    if (!driver) return [];
+    const session = driver.session({ defaultAccessMode: neo4j.session.READ });
+    try {
+        const r = await session.run(
+            'MATCH (e:Entity {indexName: $indexName}) RETURN e.name AS name, e.type AS type',
+            { indexName }
+        );
+        return r.records.map((rec) => ({ name: rec.get('name'), type: rec.get('type') }));
+    } finally {
+        await session.close();
+    }
+}
+
 export async function getGraphStats(indexName) {
     if (!driver) return null;
     const session = driver.session();

@@ -33,6 +33,7 @@ cp .env.example .env
 | --- | --- | --- | --- |
 | `GEMINI_API_KEY` | if gemini | – | Gemini API key (embeddings + chat) |
 | `PINECONE_API_KEY` | yes | – | Pinecone API key |
+| `PINECONE_INDEX_NAME` | no | `rag-shared` | The one Pinecone index shared by all users (each user has their own namespace) |
 | `MONGODB_URI` | yes | – | MongoDB Atlas connection string |
 | `JWT_SECRET` | yes | – | JWT signing secret (≥32 chars) |
 | `LLM_PROVIDER` | no | `gemini` | `gemini` or `openrouter` |
@@ -45,9 +46,17 @@ cp .env.example .env
 | `NEO4J_USERNAME` | no | – | Neo4j username |
 | `NEO4J_PASSWORD` | no | – | Neo4j password |
 | `GRAPH_RAG` | no | `false` | Enable graph building during indexing |
-| `AGENTIC_RAG` | no | `false` | Enable multi-step agentic retrieval |
+| `AGENTIC_RAG` | no | `true` | Multi-step agentic retrieval; set `false` for single-shot retrieval |
 | `SCORE_THRESHOLD` | no | 0.5 (gemini) / 0.1 (openrouter) | Min cosine similarity for a chunk |
-| `TOP_K` | no | 4 | Chunks retrieved per search |
+| `TOP_K` | no | 6 | Default chunks retrieved per search |
+| `MAX_PDFS_PER_USER` | no | 50 | PDFs a user may keep |
+| `MAX_PENDING_PER_USER` | no | 10 | PDFs a user may have queued/indexing at once |
+| `INDEX_CONCURRENCY` | no | 2 | Indexing jobs running at once on the server |
+| `INDEX_CONCURRENCY_PER_USER` | no | 1 | Indexing jobs running at once per user |
+| `GRAPH_CONCURRENCY` | no | 8 | Entity-extraction LLM calls in flight across all graph builds |
+| `GRAPH_MAX_NODES` / `GRAPH_MAX_RELATIONSHIPS` | no | 180000 / 360000 | Stop building new graphs before Neo4j is full |
+| `CHUNK_CACHE_MAX_USERS` / `CHUNK_CACHE_MAX_MB` / `CHUNK_CACHE_TTL_MINUTES` | no | 50 / 200 / 15 | In-memory chunk + keyword-index cache |
+| `FAILED_UPLOAD_RETENTION_DAYS` | no | 7 | How long failed uploads keep their file for "Retry" |
 | `PINECONE_CLOUD` | no | `aws` | Serverless cloud for new index |
 | `PINECONE_REGION` | no | `us-east-1` | Serverless region for new index |
 | `CORS_ORIGINS` | no | (all) | Comma-separated allowed origins |
@@ -69,44 +78,68 @@ Open http://localhost:5173 → sign up → upload a PDF → ask questions.
 ## Running tests
 
 ```bash
-npm test            # syntax checks + 94 behavioral tests (no API keys needed)
+npm test            # syntax checks + behavioral tests (no API keys needed)
 npm run test:syntax # syntax checks only
 ```
 
 ## How indexing works
 
-- `pdfLoader.js` extracts text page by page using PDF.js (bundled with `pdf-parse`).
-- `chunking.js` cleans repeated headers, skips TOC pages, builds cross-page chunks.
-- Each chunk is embedded **before** the index is modified (safe against failures).
+- `pdfLoader.js` extracts text page by page using PDF.js (bundled with `pdf-parse`), with layout analysis: table rows are rebuilt and columns separated by ` | `, wide gaps and paragraph breaks are detected, and multi-column pages keep their column order.
+- `chunking.js` removes running headers/footers (lines repeated on most pages), skips TOC pages, builds cross-page chunks.
+- Each chunk is embedded with its document name as context (`Document: <name>`) and **before** the index is modified (safe against failures). Gemini embeddings use the `RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` task types.
+- Chunk text is also stored in MongoDB (`chunks` collection, one document per chunk) for reading-order page fetches and keyword search.
+- Scanned (image-only) PDFs are rejected with a clear message; run OCR first.
 - Embedding and upserting are separate phases (failed upserts don't re-embed).
-- Per-document vectors: each upload tags chunks with `documentId` and upserts (no full index clear), so multiple PDFs coexist.
-- Stale vectors for the same document are removed before re-indexing.
+- One shared Pinecone index (`PINECONE_INDEX_NAME`, default `rag-shared`) with a **namespace per user**; vector ids are `<documentId>-<chunk>`, so a document's vectors are listed and deleted by id prefix.
+- Stale vectors for the same document are removed before re-indexing. The shared index is never deleted or recreated automatically.
 - Index stats are polled to verify the expected vector count.
 - Failed batches are retried with exponential backoff + jitter; `Retry-After` headers honored.
-- If `GRAPH_RAG=true` and Neo4j is configured, entities and relations are extracted via LLM and stored in Neo4j (batched, parallel, ~3x faster than sequential).
-- The original PDF is deleted from disk after indexing (vectors + graph persist externally).
+- If a graph is requested and Neo4j is configured, entities and relations are extracted via LLM and stored in Neo4j as a separate queued job after the PDF is searchable. Extraction calls are limited server-wide (`GRAPH_CONCURRENCY`); failed batches are reported as a warning ("Build Graph" retries). New graphs are refused when Neo4j nears `GRAPH_MAX_NODES` / `GRAPH_MAX_RELATIONSHIPS`.
+- The original PDF is deleted from disk after successful indexing; failed uploads keep it for "Retry" (`FAILED_UPLOAD_RETENTION_DAYS`).
+
+## Multiple PDFs and users
+
+- Select or drop up to 10 PDFs at once; each is uploaded separately and shown with its own progress.
+- Uploads go through an in-process **job queue**: at most `INDEX_CONCURRENCY` jobs on the server and `INDEX_CONCURRENCY_PER_USER` per user, first-in first-out, so one user's batch cannot starve others or trigger rate limits. Queued PDFs show their queue position.
+- Limits per user: `MAX_PDFS_PER_USER` total, `MAX_PENDING_PER_USER` waiting at once (HTTP 429 with a clear message).
+- On restart, queued/interrupted uploads and graph builds are re-queued from MongoDB (if the uploaded file is still on disk; on hosts with ephemeral disks a redeploy loses unfinished uploads, which are marked failed).
+- Duplicate file names get distinct display names (`report (2).pdf`), so every document can be targeted by name.
+- Each user's chunk text and keyword index are cached in memory between questions (LRU, `CHUNK_CACHE_*`), instead of reloading everything from MongoDB per question.
+
+### Migrating from per-user Pinecone indexes
+
+Older versions created one Pinecone index per user. Copy them into the shared index (vectors and metadata are copied as-is; nothing is re-embedded):
+
+```bash
+npm run migrate:pinecone -- --dry-run     # show what would be copied
+npm run migrate:pinecone                  # copy and verify
+npm run migrate:pinecone -- --delete-old  # copy, verify, then delete the legacy indexes
+```
+
+Chunk arrays stored inside old `Pdf` documents are moved to the `chunks` collection automatically when the server starts.
 
 ## How querying works
 
-- At startup, the backend verifies the Pinecone index exists and is compatible.
-- **Classic mode** (default): rewrite follow-up → embed query → Pinecone top-K → score filter → generate answer.
-- **Agentic mode** (`AGENTIC_RAG=true`): the LLM plans and runs multiple searches with its own sub-queries, can use graph queries, tables, calculator, and page fetcher tools.
-- **Document filtering**: select specific PDFs in the UI (or mention a document name in your question) to restrict search.
-- **Page-specific questions** ("what's on page 5?") pre-fetch the full page content.
-- Retrieved chunks below `SCORE_THRESHOLD` are discarded; if none remain, a fallback answer is returned.
-- Conversation memory is kept in-memory (last 10 messages) and pruned.
+- The backend checks that the shared Pinecone index exists and is compatible (cached for a few minutes) and queries only the user's namespace.
+- **Agentic mode** (default): the LLM decomposes the question, runs several hybrid searches (dense vectors + BM25 keyword search fused with reciprocal rank fusion), and can read whole pages, extract tables, calculate, and query the knowledge graph. Tool errors are reported back to the model instead of failing the request.
+- **Classic mode** (`AGENTIC_RAG=false`): rewrite follow-up → embed query → Pinecone top-K → score filter → generate answer.
+- **Document filtering**: select specific PDFs in the UI to restrict search; the agent only sees the selected documents. In classic mode, naming exactly one document in a non-comparative question narrows the search to it.
+- **Simple page questions** ("summarize page 5") with a single document in scope pre-fetch that page in reading order; multi-part questions go through full retrieval.
+- Retrieved chunks below `SCORE_THRESHOLD` are discarded; if no evidence is found, a fallback answer is returned. The model is told to say which parts the documents do not cover rather than guess.
+- The model sees the last 10 conversation messages; the UI keeps the full conversation.
 - Greetings/compliments are answered by the LLM directly (no DB search).
 
 ## LLM tools (agentic mode)
 
 | Tool | Purpose |
 |---|---|
-| `search_documents` | Vector search (Pinecone) with optional document filter |
-| `get_page_content` | Fetch full text of a specific page |
-| `extract_tables` | Extract tabular data from a page |
-| `calculate` | Safe math evaluation |
-| `query_graph` | Cypher queries on Neo4j (relationships, traversal) |
-| `list_documents` | List all indexed documents |
+| `search_documents` | Hybrid search (Pinecone vectors + BM25 keywords) with optional document filter |
+| `get_page_content` | Full text of a page, in reading order, labelled by page and document |
+| `extract_tables` | Table rows from a page (columns separated by ` \| `) |
+| `calculate` | Safe math evaluation (`^`/`**` powers, `12%` percentages, thousands separators) |
+| `query_graph` | Fixed, read-only graph operations: `neighbors`, `path`, `list_entities`, `entity_types`, `relation_types` (no model-written Cypher; always scoped to the user and selected documents) |
+| `get_related_entities` | Relations around an entity plus the passages that mention it |
+| `list_documents` | List the documents in scope |
 | `compare_documents` | Find shared entities across documents |
 
 ## Frontend (React)
@@ -118,7 +151,7 @@ npm run dev      # http://localhost:5173
 npm run build    # production build
 ```
 
-Features: login/signup, PDF upload (drag-and-drop, 25 MB, PDF only), per-PDF indexing progress (Vector DB + Graph DB bars), document filter pills, chat with markdown rendering + citations, "Build Graph" on-demand, remove (cleans vectors + graph), clear chat, export as PDF.
+Features: login/signup, multi-file PDF upload (drag-and-drop, up to 10 at a time, 25 MB each), queue position, retry for failed uploads, per-PDF indexing progress (Vector DB + Graph DB bars), document filter pills, chat with markdown rendering + citations, "Build Graph" on-demand, remove (cleans vectors + graph), clear chat, export as PDF.
 
 ## Deployment (Railway)
 
@@ -127,7 +160,7 @@ npm run build    # builds frontend
 npm start        # starts backend (serves frontend + API)
 ```
 
-Set all env vars in Railway dashboard. The `railway.json` handles build/deploy. The backend serves the frontend from `frontend/dist`.
+Set all env vars in Railway dashboard (set `PINECONE_INDEX_NAME` explicitly so every deploy uses the same shared index). The `railway.json` handles build/deploy. The backend serves the frontend from `frontend/dist`.
 
 ## Files
 
@@ -141,16 +174,22 @@ src/           Backend source
   query.js      Chat session (classic + agentic, tools, citations)
   reset.js      Delete all vectors from an index
   tools.js      Agent tools (search, page, tables, calc, graph, compare)
+  chunkStore.js Chunk text access: reading-order pages + BM25 keyword search
+  chunkCache.js Per-user LRU cache of chunk stores
+  jobQueue.js   Background job queue (global + per-user concurrency)
+  pdfJobs.js    Indexing / graph jobs, restart recovery, chunk migration
+  vectorIndex.js  Shared-index namespace helpers (list/delete/fetch by document)
+  migratePinecone.js  Copy legacy per-user indexes into the shared index
   graph.js      Neo4j Aura client + graph helpers
   graphBuilder.js  Knowledge graph construction
   entityExtractor.js  LLM entity/relation extraction
   server.js     Express API + frontend serving
-  models/       Mongoose models (User, Pdf)
+  models/       Mongoose models (User, Pdf, Chunk)
   middleware/   Auth middleware
-  utils/        Helpers (index name, document matcher)
-tests/         node:test behavioral tests (94 tests)
+  utils/        Helpers (index name, document matcher, display names, limiter)
+tests/         node:test behavioral tests
 frontend/      React (Vite) frontend
-uploads/       Uploaded PDFs (gitignored, deleted after indexing)
+uploads/       Uploaded PDFs (gitignored, deleted after successful indexing)
 .env.example   Environment variable template
 ```
 EOF

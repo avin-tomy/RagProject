@@ -21,6 +21,58 @@ export function cleanPageText(text) {
         .trim();
 }
 
+const EDGE_LINES = 4;
+
+function boilerplateKey(line) {
+    return line
+        .toLowerCase()
+        .replace(/\d+/g, '#')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+/**
+ * Remove running headers/footers: short lines near the top or bottom of a page
+ * that repeat (ignoring page numbers) on at least half of the pages. They add
+ * the same noise to every chunk and its embedding.
+ *
+ * @param {{ page: number, text: string }[]} pages
+ * @returns {{ page: number, text: string }[]}
+ */
+export function removeRepeatedLines(pages) {
+    if (!Array.isArray(pages) || pages.length < 3) return pages;
+
+    // On short pages look at fewer edge lines so body text is not mistaken
+    // for a header/footer.
+    const edgeCount = (n) => Math.min(EDGE_LINES, Math.max(1, Math.floor(n / 2)));
+
+    const edgeKeys = (text) => {
+        const lines = String(text).split('\n').map((l) => l.trim()).filter(Boolean);
+        const e = edgeCount(lines.length);
+        return new Set([...lines.slice(0, e), ...lines.slice(-e)]
+            .filter((l) => l.length <= 120)
+            .map(boilerplateKey)
+            .filter((k) => k.replace(/[#\s|]/g, '').length > 0 || k.includes('#')));
+    };
+
+    const counts = new Map();
+    for (const p of pages) {
+        for (const k of edgeKeys(p.text)) counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    const minPages = Math.max(3, Math.ceil(pages.length * 0.5));
+    const repeated = new Set([...counts].filter(([, c]) => c >= minPages).map(([k]) => k));
+    if (repeated.size === 0) return pages;
+
+    return pages.map((p) => {
+        const lines = String(p.text).split('\n');
+        const nonEmpty = lines.map((l, i) => (l.trim() ? i : -1)).filter((i) => i >= 0);
+        const e = edgeCount(nonEmpty.length);
+        const edge = new Set([...nonEmpty.slice(0, e), ...nonEmpty.slice(-e)]);
+        const kept = lines.filter((l, i) => !(edge.has(i) && repeated.has(boilerplateKey(l.trim()))));
+        return { ...p, text: kept.join('\n').replace(/^\s*\n+/, '') };
+    });
+}
+
 export function isTableOfContents(text) {
     const lines = text.split('\n').filter((line) => line.trim());
     if (lines.length === 0) return false;

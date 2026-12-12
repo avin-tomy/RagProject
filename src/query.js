@@ -16,7 +16,7 @@ import {
 } from './retry.js';
 import { createSearchTool, createGraphTool, createDocumentListTool, createCompareDocumentsTool, createPageContentTool, createExtractTablesTool, createCalculatorTool, createRelatedEntitiesTool } from './tools.js';
 import * as graph from './graph.js';
-import { parsePageNumber } from './utils/documentMatcher.js';
+import { parsePageNumber, isSimplePageQuestion } from './utils/documentMatcher.js';
 import { pageRange } from './utils/pageRange.js';
 import { formatScoreRange } from './utils/scoreRange.js';
 
@@ -92,6 +92,42 @@ export function needsRewrite(question, chatHistory = []) {
 
 export { formatScoreRange };
 
+function parseToolResult(raw) {
+    try { return JSON.parse(raw) ?? {}; } catch { return {}; }
+}
+
+/**
+ * Whether a tool result contains document evidence the answer can rely on.
+ * Every evidence-producing tool must be listed here, otherwise answers built
+ * from it are replaced with the fallback message.
+ */
+export function toolFoundContext(name, parsed) {
+    if (!parsed || parsed.error) return false;
+    switch (name) {
+        case 'search_documents': return (parsed.count ?? 0) > 0;
+        case 'get_page_content': return (parsed.chunks ?? 0) > 0;
+        case 'extract_tables': return Boolean(parsed.content);
+        case 'query_graph': return (parsed.records?.length ?? 0) > 0;
+        case 'get_related_entities': return (parsed.relations?.length ?? 0) > 0 || Boolean(parsed.context);
+        case 'compare_documents': return (parsed.sharedEntities?.length ?? 0) > 0;
+        default: return false;
+    }
+}
+
+const REFUSAL_PATTERN = /don't have enough|do not have enough|not enough (information|context)|insufficient (information|context)|could not find|couldn't find|unable to find|unable to answer|cannot answer|not able to (find|answer)|no (relevant|supporting) (information|context|passages)|does not (contain|mention|provide)|doesn't (contain|mention|provide)/i;
+
+/**
+ * A blanket refusal says the information is missing without citing any
+ * evidence. A partial answer ("X is 5 [Page 2]; the date is not mentioned")
+ * is a legitimate result and must not be discarded.
+ */
+export function isBlanketRefusal(text) {
+    const t = String(text ?? '').trim();
+    if (!t) return false;
+    if (!REFUSAL_PATTERN.test(t)) return false;
+    return !/\[Page\s*\d/i.test(t);
+}
+
 function conversationalReply(question) {
     const text = String(question ?? '').trim().toLowerCase();
     if (/^(hi|hello|hey)\b/.test(text)) return "Hello! How can I help you today?";
@@ -130,6 +166,7 @@ export function createChatSession({
     indexName = null,
     documentFilter = null,
     documents = null,
+    chunkStore = null,
 } = {}) {
     if (!vectorStore || typeof vectorStore.similaritySearchWithScore !== 'function') {
         throw new Error('createChatSession requires a vectorStore');
@@ -165,21 +202,24 @@ export function createChatSession({
     const rewriteChain = rewritePrompt.pipe(rewriteModel).pipe(new StringOutputParser());
     const chain = answerPrompt.pipe(model).pipe(new StringOutputParser());
 
+    const docs = documents || [];
+    const scopeOptions = { documentFilter, documents: docs, chunkStore };
     const searchTool = agentic
-        ? createSearchTool(vectorStore, { scoreThreshold, defaultTopK: topK, documentFilter, documents: documents || [] })
+        ? createSearchTool(vectorStore, { scoreThreshold, defaultTopK: topK, ...scopeOptions })
         : null;
+    const pageTool = createPageContentTool(vectorStore, scopeOptions);
     const agentTools = [];
     if (searchTool) agentTools.push(searchTool);
-    agentTools.push(createPageContentTool(vectorStore, { scoreThreshold, documentFilter, documents: documents || [] }));
-    agentTools.push(createExtractTablesTool(vectorStore, { documentFilter, documents: documents || [] }));
+    agentTools.push(pageTool);
+    agentTools.push(createExtractTablesTool(vectorStore, scopeOptions));
     agentTools.push(createCalculatorTool());
     if (agentic) {
-        agentTools.push(createDocumentListTool(documents || []));
+        agentTools.push(createDocumentListTool(docs));
     }
     if (agentic && indexName && graph.getDriver()) {
-        agentTools.push(createGraphTool(indexName));
-        agentTools.push(createCompareDocumentsTool(indexName));
-        agentTools.push(createRelatedEntitiesTool(indexName));
+        agentTools.push(createGraphTool(indexName, { documents: docs }));
+        agentTools.push(createCompareDocumentsTool(indexName, { documents: docs }));
+        agentTools.push(createRelatedEntitiesTool(indexName, { documents: docs }));
     }
     const toolByName = Object.fromEntries(agentTools.map((t) => [t.name, t]));
     const agentModel = agentic && agentTools.length ? model.bindTools(agentTools) : null;
@@ -188,6 +228,39 @@ export function createChatSession({
     function pruneHistory() {
         if (chatHistory.length > maxHistoryMessages) {
             chatHistory.splice(0, chatHistory.length - maxHistoryMessages);
+        }
+    }
+
+    // Page shortcuts only make sense when one document is in scope; otherwise
+    // "page 4" is ambiguous and pages from different files would be mixed.
+    function singleDocumentScope() {
+        return docs.length <= 1;
+    }
+
+    // Load prior turns (e.g. from the client), keeping only the most recent
+    // messages so prompts stay bounded.
+    function loadHistory(messages = []) {
+        for (const m of messages) {
+            if (m instanceof HumanMessage || m instanceof AIMessage) chatHistory.push(m);
+        }
+        pruneHistory();
+    }
+
+    // A failing tool must not abort the whole answer: report the error back to
+    // the model so it can try different arguments or another tool.
+    async function runTool(tc) {
+        const t = toolByName[tc.name];
+        if (!t) {
+            return JSON.stringify({ error: `Unknown tool "${tc.name}". Available tools: ${Object.keys(toolByName).join(', ')}` });
+        }
+        try {
+            const raw = await t.invoke(tc.args ?? {});
+            return typeof raw === 'string' ? raw : JSON.stringify(raw);
+        } catch (err) {
+            console.warn(`  ${tc.name} failed: ${errorMessage(err)}`);
+            return JSON.stringify({
+                error: `${tc.name} failed: ${errorMessage(err)}. Try different arguments or another tool.`,
+            });
         }
     }
 
@@ -209,13 +282,11 @@ export function createChatSession({
             return;
         }
 
-        // Detect page-specific questions and pre-fetch that page's content.
+        // Shortcut only for simple, single-page questions ("summarize page 4").
+        // Anything comparative or multi-part goes through normal retrieval.
         const pageNum = parsePageNumber(question);
-        const pageRefCount = (String(question).match(/page\s+\w+/gi) || []).length;
-        const isSimplePageQuestion = pageRefCount === 1 && String(question).trim().split(/\s+/).length <= 12;
-        if (pageNum && isSimplePageQuestion) {
+        if (pageNum && isSimplePageQuestion(question) && singleDocumentScope()) {
             try {
-                const pageTool = createPageContentTool(vectorStore, { scoreThreshold, documentFilter, documents: documents || [] });
                 const raw = await pageTool.invoke({ page: pageNum });
                 let parsed = {};
                 try { parsed = JSON.parse(raw); } catch { parsed = {}; }
@@ -244,16 +315,15 @@ export function createChatSession({
             }
         }
 
-        const docList = Array.isArray(documents) && documents.length
-            ? documents.map((d) => `- ${d.name}${d.documentId ? ` (id: ${d.documentId})` : ''}`).join('\n')
+        const docList = docs.length
+            ? docs.map((d) => `- ${d.name}${d.pageCount ? ` (${d.pageCount} pages)` : ''}`).join('\n')
             : '(no documents indexed yet — tell the user to upload a PDF first)';
 
-        const graphAvailable = !!graph.getDriver();
+        const graphAvailable = Boolean(toolByName.query_graph);
         const graphSection = graphAvailable
-            ? `\nGraph schema (use with query_graph / get_related_entities):\n` +
-              `  Nodes: Document {indexName,name,pageCount,documentId}; Chunk {indexName,id,text,page,pageEnd,index,documentId}; Entity {indexName,name,type,description}.\n` +
-              `  Edges: (Chunk)-[:PART_OF]->(Document); (Chunk)-[:MENTIONS]->(Entity); (Entity)-[:RELATES_TO {type,documentId,evidence}]->(Entity).\n` +
-              `  Always filter by indexName ($indexName is provided). Example: MATCH (e:Entity {indexName:$indexName})-[:RELATES_TO]->(r) RETURN e.name, type(r), r.name LIMIT 20\n`
+            ? `\nA knowledge graph of entities and relations extracted from the documents is available ` +
+              `(query_graph, get_related_entities, compare_documents). Use it to discover how things connect, ` +
+              `then confirm facts and page numbers with search_documents or get_page_content.\n`
             : '';
 
         const AGENTIC_SYSTEM_PROMPT = `You are an expert research assistant answering questions about the provided documentation.
@@ -272,11 +342,11 @@ B. Retrieval strategy
    - Parallelize independent sub-queries.
    - Choose topK per sub-query: 4-6 for a single fact; 8-12 for broader coverage or aggregation; up to 20 only when reading a whole page/section.
    - Cross-document: list_documents first, then search per document (pass "document").
-   - Specific page: get_page_content.
-   - Tables/slabs/rates/thresholds: extract_tables on that page.
-   - Arithmetic (interest, EMI, percentages, totals, differences): calculate. Never do mental math.
-   - Relationships/traversal/prerequisites/dependencies/how concepts connect: query_graph or get_related_entities (only if graph is available).
-   - Cross-document overlap/common concepts: compare_documents.
+   - Specific page: get_page_content. Page numbers are the PDF's page order (1 = first page of the file); printed page labels may differ.
+   - Tables/slabs/rates/thresholds: extract_tables on that page, then map each value to its row and column header.
+   - Arithmetic (interest, EMI, growth, percentages, totals, differences): calculate. Never do mental math.
+   - Relationships/traversal/prerequisites/dependencies/how concepts connect: query_graph or get_related_entities (only if available).
+   - Cross-document overlap/common concepts: compare_documents (if available), plus search_documents per document.
    - If a passage references another page/section/table ("see page X", "as per section Y", "refer table Z"), fetch that target too.
 
 C. Iterate before concluding
@@ -318,6 +388,7 @@ Rules
         let hasContext = false;
         let hasCalculation = false;
         let searched = false;
+        let forcedRetries = 0;
         let steps = 0;
 
         while (steps < maxAgentSteps) {
@@ -337,43 +408,34 @@ Rules
             const toolCalls = ai.tool_calls ?? [];
             if (toolCalls.length === 0) {
                 const candidate = toText(ai.content);
-                const seemsInsufficient = /don't have enough|do not have enough|not enough (information|context)|insufficient (information|context)|could not find|unable to find|unable to answer|cannot answer|cannot fully|not able to (find|answer)|no (relevant|supporting) (information|context|passages)/i.test(candidate);
-                // Don't accept a premature "not enough information" answer; force more retrieval.
-                if (seemsInsufficient && searched && steps < maxAgentSteps) {
-                    console.log('Answer looks insufficient; forcing additional retrieval...');
+                // One extra retrieval round for a blanket refusal. Partial answers
+                // that cite evidence are accepted as they are.
+                if (isBlanketRefusal(candidate) && searched && forcedRetries < 1 && steps < maxAgentSteps) {
+                    forcedRetries++;
+                    console.log('Answer is a blanket refusal; trying one more retrieval round...');
                     messages.push(new HumanMessage(
-                        'Your previous answer concluded information is missing. Do not conclude yet. ' +
-                        'Run at least 2 more varied searches with different phrasing, and fetch the full content ' +
-                        'of any promising page with get_page_content, then answer. Do not repeat prior queries.'
+                        'Before concluding that the information is missing, try up to 2 more searches with different ' +
+                        'wording (synonyms, and the exact terms the document is likely to use), and read the full page ' +
+                        'of any promising result with get_page_content. Do not repeat earlier queries. If it is still ' +
+                        'not found, say precisely which part of the question the documents do not cover.'
                     ));
                     continue;
                 }
-                // Even when no more retrieval steps remain, do not accept an "insufficient"
-                // verdict if we already gathered context: finalize from the gathered passages
-                // instead of echoing the premature conclusion.
-                if (seemsInsufficient && hasContext) {
-                    console.log('Answer looks insufficient despite gathered context; finalizing from context...');
-                    finalAnswer = null;
-                    break;
-                }
-                finalAnswer = candidate;
+                finalAnswer = candidate.trim() ? candidate : null;
                 break;
             }
 
             searched = true;
-            console.log(`Step ${steps}: searching ${toolCalls.length} query(s)...`);
+            console.log(`Step ${steps}: running ${toolCalls.length} tool call(s)...`);
             const toolMessages = await Promise.all(toolCalls.map(async (tc) => {
-                const t = toolByName[tc.name];
                 const args = tc.args ?? {};
-                const raw = t ? await t.invoke(args) : JSON.stringify({ error: `Unknown tool ${tc.name}` });
-                let parsed = {};
-                try { parsed = JSON.parse(raw); } catch { parsed = {}; }
-                if (tc.name === 'search_documents' && (parsed.count ?? 0) > 0) hasContext = true;
-                if (tc.name === 'get_page_content' && (parsed.chunks ?? 0) > 0) hasContext = true;
-                if (tc.name === 'extract_tables' && parsed.hasTables) hasContext = true;
-                if (tc.name === 'query_graph' && Array.isArray(parsed.records) && parsed.records.length > 0) hasContext = true;
+                const raw = await runTool(tc);
+                const parsed = parseToolResult(raw);
+                if (toolFoundContext(tc.name, parsed)) hasContext = true;
                 if (tc.name === 'calculate' && parsed.result != null) hasCalculation = true;
-                if (tc.name === 'search_documents') {
+                if (parsed.error) {
+                    console.log(`  ${tc.name} → error: ${parsed.error}`);
+                } else if (tc.name === 'search_documents') {
                     console.log(`  search "${args.query}" → ${parsed.count ?? 0} chunks`);
                 } else if (tc.name === 'get_page_content') {
                     console.log(`  page ${args.page} → ${parsed.chunks ?? 0} chunks`);
@@ -382,21 +444,20 @@ Rules
                 } else {
                     console.log(`  ${tc.name} → ${parsed.count ?? parsed.records?.length ?? 'done'}`);
                 }
-                return new ToolMessage({ tool_call_id: tc.id, content: raw });
+                return new ToolMessage({ tool_call_id: tc.id, name: tc.name, content: raw });
             }));
             messages.push(...toolMessages);
         }
 
         if (finalAnswer === null) {
             // Safety net: if no context was gathered, try the original question directly.
-            if (!hasContext) {
+            if (!hasContext && searchTool) {
                 console.log('No context gathered; retrying with the original question...');
-                const raw = await searchTool.invoke({ query: question, topK: topK });
-                let parsed = {};
-                try { parsed = JSON.parse(raw); } catch { parsed = {}; }
+                const raw = await runTool({ name: searchTool.name, args: { query: question, topK } });
+                const parsed = parseToolResult(raw);
                 if ((parsed.count ?? 0) > 0) {
                     hasContext = true;
-                    messages.push(new HumanMessage(`Retrieved context (fallback search):\n${raw}`));
+                    messages.push(new HumanMessage(`Retrieved context (fallback search):\n${parsed.context}`));
                 }
             }
             for (let attempt = 0; attempt < 2 && (!finalAnswer || !finalAnswer.trim()); attempt++) {
@@ -404,7 +465,14 @@ Rules
                 const finalizer = model.bindTools([]);
                 const finalMessages = [
                     ...messages,
-                    new HumanMessage('You have gathered enough context above. Now answer the original question based only on those retrieved passages. Do not call any tools. Address every sub-part of the question. Cite a page number for every factual claim, including names, dates, and figures. Use calculate for any arithmetic. The context above was judged relevant to the question, so synthesize the best answer you can from it; only say information is missing for specific sub-parts that are truly absent, never a blanket "I don\'t have enough information".'),
+                    new HumanMessage(
+                        'Stop calling tools and answer the original question now, using only the tool results above. ' +
+                        'Address every sub-part of the question. Cite [Page N] (and the document name when there are ' +
+                        'several documents) for every factual claim, including names, dates and figures. Use only ' +
+                        'numbers that appear in the results or were computed by the calculate tool. If the results do ' +
+                        'not answer a sub-part, say clearly which part the documents do not cover. Do not guess and do ' +
+                        'not use outside knowledge.'
+                    ),
                 ];
                 const last = await withRetry(
                     () => finalizer.invoke(finalMessages),
@@ -472,13 +540,11 @@ Rules
             return;
         }
 
-        // Detect page-specific questions and pre-fetch that page's content.
+        // Shortcut only for simple, single-page questions ("summarize page 4").
+        // Anything comparative or multi-part goes through normal retrieval.
         const pageNum = parsePageNumber(question);
-        const pageRefCount = (String(question).match(/page\s+\w+/gi) || []).length;
-        const isSimplePageQuestion = pageRefCount === 1 && String(question).trim().split(/\s+/).length <= 12;
-        if (pageNum && isSimplePageQuestion) {
+        if (pageNum && isSimplePageQuestion(question) && singleDocumentScope()) {
             try {
-                const pageTool = createPageContentTool(vectorStore, { scoreThreshold, documentFilter, documents: documents || [] });
                 const raw = await pageTool.invoke({ page: pageNum });
                 let parsed = {};
                 try { parsed = JSON.parse(raw); } catch { parsed = {}; }
@@ -487,7 +553,7 @@ Rules
                     console.log(`Using full content of page ${pageNum}.`);
                     const context = ctx;
                     console.log('Generating answer with Gemini...');
-                    const payload = { context: `[Page ${pageNum}]\n${context}`, question, chat_history: chatHistory.slice(-6) };
+                    const payload = { context, question, chat_history: chatHistory.slice(-6) };
                     let answerResult;
                     if (streaming) {
                         let wroteChunk = false;
@@ -581,7 +647,12 @@ Rules
         }
 
         const context = retrievedDocs
-            .map((doc) => `[Page ${pageRange(doc) ?? 'unknown'}]\n${doc.pageContent}`)
+            .map((doc) => {
+                const source = docs.length > 1
+                    ? ` | ${docs.find((d) => String(d.documentId) === String(doc.metadata?.documentId))?.name ?? doc.metadata?.source ?? 'doc'}`
+                    : '';
+                return `[Page ${pageRange(doc) ?? 'unknown'}${source}]\n${doc.pageContent}`;
+            })
             .join('\n\n---\n\n');
 
         console.log('Generating answer with Gemini...');
@@ -640,5 +711,5 @@ Rules
         }
     }
 
-    return { chatting, chatHistory, rewriteQuestion };
+    return { chatting, chatHistory, rewriteQuestion, loadHistory };
 }

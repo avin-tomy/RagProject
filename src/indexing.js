@@ -13,9 +13,10 @@ import {
     EMBEDDING_DIMENSION,
     INDEX_METRIC,
 } from './config.js';
-import { chunkPages, cleanPageText, isTableOfContents, CHUNK_SIZE } from './chunking.js';
+import { chunkPages, cleanPageText, isTableOfContents, removeRepeatedLines, CHUNK_SIZE } from './chunking.js';
 import { loadPdfPages } from './pdfLoader.js';
 import * as graph from './graph.js';
+import { deleteDocumentVectors } from './vectorIndex.js';
 
 import {
     withRetry,
@@ -92,7 +93,15 @@ export function chunkStats(docs) {
     };
 }
 
-export async function ensurePineconeIndex(pinecone, indexName) {
+/**
+ * @param {object} pinecone
+ * @param {string} indexName
+ * @param {{ recreateIfIncompatible?: boolean }} [options]
+ *   Only the single-PDF CLI may recreate (and so wipe) an incompatible index.
+ *   The web app's index is shared by all users, so it must never be deleted
+ *   automatically; an incompatible shared index is reported as an error.
+ */
+export async function ensurePineconeIndex(pinecone, indexName, { recreateIfIncompatible = false } = {}) {
     console.log('Checking Pinecone for an existing index...');
 
     let existingIndex;
@@ -104,8 +113,12 @@ export async function ensurePineconeIndex(pinecone, indexName) {
 
     if (existingIndex) {
         // If the existing index is incompatible (e.g., embedding model changed),
-        // delete it and recreate with the correct configuration.
-        if (existingIndex.dimension !== EMBEDDING_DIMENSION || existingIndex.metric !== INDEX_METRIC) {
+        // delete it and recreate with the correct configuration (CLI only).
+        const incompatible = existingIndex.dimension !== EMBEDDING_DIMENSION || existingIndex.metric !== INDEX_METRIC;
+        if (incompatible && !recreateIfIncompatible) {
+            assertIndexCompatible(existingIndex, indexName);
+        }
+        if (incompatible) {
             console.log(
                 `Index "${indexName}" is incompatible ` +
                 `(dimension=${existingIndex.dimension}, metric=${existingIndex.metric}). ` +
@@ -204,7 +217,7 @@ export async function buildChunks(rawPages, options = {}) {
     const pages = [];
     let tocPagesSkipped = 0;
 
-    for (const { page, text } of rawPages) {
+    for (const { page, text } of removeRepeatedLines(rawPages)) {
         const cleaned = cleanPageText(text);
         if (!cleaned) continue;
 
@@ -230,6 +243,9 @@ export async function embedBatches(
     const {
         maxAttempts = BATCH_MAX_ATTEMPTS,
         baseDelayMs = BATCH_RETRY_BASE_DELAY_MS,
+        // Text actually embedded for a chunk (e.g. with a document-name prefix).
+        // The stored pageContent is unchanged.
+        textForEmbedding = (doc) => doc.pageContent || '',
     } = options;
 
     validateRetryOptions({ maxAttempts, baseDelayMs });
@@ -248,7 +264,7 @@ export async function embedBatches(
         console.log(`  ${label}: embedding...`);
 
         const texts = batch.docs.map((doc) => {
-            const text = (doc.pageContent || '').trim();
+            const text = String(textForEmbedding(doc) ?? '').trim();
             return text.length > 0 ? text : '[empty]';
         });
         const result = await withRetry(
@@ -387,9 +403,11 @@ export async function clearIndexVectors(pineconeIndex, existingCount, options = 
     return { ok: false, message: result.message };
 }
 
-export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOverride, buildGraph, onProgress, onChunks, onTotalPages, documentId } = {}) {
+export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOverride, namespace, buildGraph, onProgress, onChunks, onTotalPages, documentId, documentName } = {}) {
     const resolvedPdfPath = resolvePdfPath(pdfPath);
     const pdfFileName = path.basename(resolvedPdfPath);
+    // The user-facing file name (uploads are stored as "<timestamp>-<name>").
+    const displayName = documentName || pdfFileName;
 
     let indexName = null;
     if (!dryRun) {
@@ -406,7 +424,7 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
 
     console.log('Splitting document into chunks...');
     const { docs: chunkedDocs, tocPagesSkipped } = await buildChunks(rawPages, {
-        metadata: { source: pdfFileName, documentId: documentId || '' },
+        metadata: { source: displayName, documentId: documentId || '' },
     });
 
     console.log(
@@ -427,6 +445,13 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
     }
 
     if (chunkedDocs.length === 0) {
+        const textChars = rawPages.reduce((sum, p) => sum + (p.text || '').trim().length, 0);
+        if (textChars === 0) {
+            throw new Error(
+                'This PDF has no extractable text (it is probably scanned or image-only). ' +
+                'Run OCR on it (for example, "Save as searchable PDF" in Acrobat or ocrmypdf) and upload it again.'
+            );
+        }
         throw new Error('No chunks were generated from the PDF.');
     }
 
@@ -435,17 +460,21 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
     const idPrefix = documentId || pdfFileName;
     const chunkIds = chunkedDocs.map((_, index) => `${idPrefix}-${index}`);
 
-    console.log('Configuring Gemini embedding model...');
-    const embeddingModel = createEmbeddingModel();
+    console.log('Configuring embedding model...');
+    const embeddingModel = createEmbeddingModel({ purpose: 'document' });
 
     console.log('Connecting to Pinecone...');
     const pinecone = createPineconeClient();
-    await ensurePineconeIndex(pinecone, indexName);
-    const pineconeIndex = pinecone.Index(indexName);
-    console.log(`Connected to index "${indexName}"`);
+    // With a namespace (web app) the index is shared by all users and must
+    // never be recreated automatically.
+    await ensurePineconeIndex(pinecone, indexName, { recreateIfIncompatible: !namespace });
+    const baseIndex = pinecone.Index(indexName);
+    const pineconeIndex = namespace ? baseIndex.namespace(namespace) : baseIndex;
+    console.log(`Connected to index "${indexName}"${namespace ? ` (namespace "${namespace}")` : ''}`);
 
     const vectorStore = await PineconeStore.fromExistingIndex(embeddingModel, {
-        pineconeIndex,
+        pineconeIndex: baseIndex,
+        ...(namespace ? { namespace } : {}),
         maxConcurrency: 5,
     });
 
@@ -462,7 +491,12 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
         chunkIds,
         embeddingModel,
         INDEX_BATCH_SIZE,
-        retryOptions
+        {
+            ...retryOptions,
+            // Give every chunk its document context so retrieval can tell
+            // documents apart and short chunks keep their meaning.
+            textForEmbedding: (doc) => `Document: ${displayName.replace(/\.pdf$/i, '')}\n\n${doc.pageContent || ''}`,
+        }
     );
 
     if (embedded.failures.length > 0) {
@@ -473,35 +507,35 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
     console.log(`Embedded ${embedded.embedded}/${embedded.total} chunks successfully`);
     report('vectors', 40);
 
-    // This index is dedicated to this PDF. Clearing it also removes any stale
-    // chunks left behind when the PDF or chunking settings change.
-    const statsResult = await withRetry(
-        () => pineconeIndex.describeIndexStats(),
-        { label: 'Reading index stats', ...retryOptions }
-    );
-    let existingCount = null;
-    if (statsResult.ok) {
-        existingCount = statsResult.value.totalRecordCount ?? 0;
-        console.log(`Index currently contains ${existingCount} vectors`);
-    } else {
-        console.warn(`Could not read index stats: ${statsResult.message}`);
-    }
-
     // Remove any stale vectors for this document (re-index case) without
-    // wiping other documents in the shared user index.
+    // touching other documents. Vectors are found by id prefix, which works on
+    // every index type (deleting by metadata filter does not).
+    let existingCount = null;
     if (documentId) {
         console.log('Removing stale vectors for this document (if any)...');
         try {
-            await pineconeIndex.deleteMany({ documentId });
-            console.log('Stale vectors removed');
+            const removed = await deleteDocumentVectors(pineconeIndex, documentId);
+            console.log(removed ? `Removed ${removed} stale vectors` : 'No stale vectors found');
         } catch (err) {
-            // A 404 means there is nothing to delete (empty/fresh index); treat as success.
-            if (isNotFoundError(err)) {
-                console.log('No stale vectors found (fresh index).');
-            } else {
-                throw new Error(`Could not remove stale vectors: ${err.message}`);
-            }
+            throw new Error(`Could not remove stale vectors: ${err.message}`);
         }
+    } else {
+        // CLI mode: this index is dedicated to one PDF. Clearing it also removes
+        // stale chunks left behind when the PDF or chunking settings change.
+        const statsResult = await withRetry(
+            () => pineconeIndex.describeIndexStats(),
+            { label: 'Reading index stats', ...retryOptions }
+        );
+        if (statsResult.ok) {
+            existingCount = statsResult.value.totalRecordCount ?? 0;
+            console.log(`Index currently contains ${existingCount} vectors`);
+        } else {
+            console.warn(`Could not read index stats: ${statsResult.message}`);
+        }
+    }
+
+    if (documentId) {
+        // Per-document cleanup already done above.
     } else if (existingCount === 0) {
         console.log('Index is already empty; nothing to clear');
     } else {
@@ -553,7 +587,7 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
         try {
             const { buildKnowledgeGraph } = await import('./graphBuilder.js');
             await buildKnowledgeGraph({
-                indexName,
+                indexName: namespace || indexName,
                 docName: pdfFileName,
                 documentId: documentId || '',
                 chunks: graphChunks,
