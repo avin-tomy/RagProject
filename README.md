@@ -3,7 +3,7 @@
 A full-stack RAG (Retrieval-Augmented Generation) web application that lets users upload PDFs (bank circulars, SOPs, manuals), index them into Pinecone, and ask questions with cited answers. Includes agentic multi-step retrieval, knowledge graph (Neo4j), multi-document filtering, and a React frontend.
 
 ```
-PDF -> pdfLoader -> content-aware chunks -> Gemini/OpenRouter embeddings -> Pinecone
+PDF -> pdfLoader -> content-aware chunks -> OpenRouter embeddings -> Pinecone
                                                                           |
 question -> embedding -> Pinecone top-K (filtered by doc) -> score filter -> LLM -> cited answer
                                                                           |
@@ -13,7 +13,7 @@ question -> embedding -> Pinecone top-K (filtered by doc) -> score filter -> LLM
 ## Requirements
 
 - Node.js 20 or newer
-- A [Gemini API key](https://aistudio.google.com/apikey) **or** an [OpenRouter API key](https://openrouter.ai/keys)
+- An [OpenRouter API key](https://openrouter.ai/keys) (all chat, embedding and extraction models are called through OpenRouter)
 - A [Pinecone API key](https://app.pinecone.io)
 - A [MongoDB Atlas](https://www.mongodb.com/atlas) connection string
 - (Optional) A [Neo4j Aura](https://neo4j.com/cloud/aura/) instance for graph RAG
@@ -31,23 +31,21 @@ cp .env.example .env
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `GEMINI_API_KEY` | if gemini | – | Gemini API key (embeddings + chat) |
 | `PINECONE_API_KEY` | yes | – | Pinecone API key |
 | `PINECONE_INDEX_NAME` | no | `rag-shared` | The one Pinecone index shared by all users (each user has their own namespace) |
 | `MONGODB_URI` | yes | – | MongoDB Atlas connection string |
 | `JWT_SECRET` | yes | – | JWT signing secret (≥32 chars) |
-| `LLM_PROVIDER` | no | `gemini` | `gemini` or `openrouter` |
-| `OPENROUTER_API_KEY` | if openrouter | – | OpenRouter API key |
-| `OPENROUTER_CHAT_MODEL` | no | `inclusionai/ling-3.0-flash` | Chat model on OpenRouter |
+| `OPENROUTER_API_KEY` | yes | – | OpenRouter API key |
+| `OPENROUTER_CHAT_MODEL` | no | `inclusionai/ling-3.0-flash` | Chat/agent model (any OpenRouter model with tool calling) |
 | `OPENROUTER_EMBEDDING_MODEL` | no | `perplexity/pplx-embed-v1-0.6b` | Embedding model on OpenRouter |
-| `EMBEDDING_DIMENSION` | no | auto | Override (1024 for Perplexity, 3072 for Gemini) |
+| `EMBEDDING_DIMENSION` | no | 1024 | Must match the embedding model and the Pinecone index. Changing the embedding model requires re-indexing |
 | `EXTRACTION_MODEL` | no | chat model | Model for entity extraction |
 | `NEO4J_URI` | no | – | Neo4j Aura connection URI |
 | `NEO4J_USERNAME` | no | – | Neo4j username |
 | `NEO4J_PASSWORD` | no | – | Neo4j password |
 | `GRAPH_RAG` | no | `false` | Enable graph building during indexing |
 | `AGENTIC_RAG` | no | `true` | Multi-step agentic retrieval; set `false` for single-shot retrieval |
-| `SCORE_THRESHOLD` | no | 0.5 (gemini) / 0.1 (openrouter) | Min cosine similarity for a chunk |
+| `SCORE_THRESHOLD` | no | 0.1 | Min cosine similarity for a chunk |
 | `TOP_K` | no | 6 | Default chunks retrieved per search |
 | `MAX_PDFS_PER_USER` | no | 50 | PDFs a user may keep |
 | `MAX_PENDING_PER_USER` | no | 10 | PDFs a user may have queued/indexing at once |
@@ -86,7 +84,7 @@ npm run test:syntax # syntax checks only
 
 - `pdfLoader.js` extracts text page by page using PDF.js (bundled with `pdf-parse`), with layout analysis: table rows are rebuilt and columns separated by ` | `, wide gaps and paragraph breaks are detected, and multi-column pages keep their column order.
 - `chunking.js` removes running headers/footers (lines repeated on most pages), skips TOC pages, builds cross-page chunks.
-- Each chunk is embedded with its document name as context (`Document: <name>`) and **before** the index is modified (safe against failures). Gemini embeddings use the `RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` task types.
+- Each chunk is embedded with its document name as context (`Document: <name>`) and **before** the index is modified (safe against failures).
 - Chunk text is also stored in MongoDB (`chunks` collection, one document per chunk) for reading-order page fetches and keyword search.
 - Scanned (image-only) PDFs are rejected with a clear message; run OCR first.
 - Embedding and upserting are separate phases (failed upserts don't re-embed).

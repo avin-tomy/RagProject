@@ -483,7 +483,7 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
         baseDelayMs: BATCH_RETRY_BASE_DELAY_MS,
     };
 
-    // Embed everything *before* clearing the existing vectors. If Gemini fails,
+    // Embed everything *before* clearing the existing vectors. If embedding fails,
     // the previous index is still intact and querying keeps working.
     console.log('Preparing embeddings before modifying the existing index...');
     const embedded = await embedBatches(

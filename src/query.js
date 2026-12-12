@@ -3,7 +3,6 @@ import { StringOutputParser } from '@langchain/core/output_parsers';
 import { HumanMessage, AIMessage, SystemMessage, ToolMessage } from '@langchain/core/messages';
 import {
     createChatModel,
-    LLM_PROVIDER,
     DEFAULT_SCORE_THRESHOLD,
     DEFAULT_TOP_K,
     DEFAULT_MAX_HISTORY_MESSAGES,
@@ -45,9 +44,9 @@ Instructions:
 - Do not speculate or add information not present in the context.
 - Preserve numbers, dates, and units exactly as written.`;
 
-const answerSystemMessage = LLM_PROVIDER === 'openrouter'
-    ? new SystemMessage({ content: [{ type: 'text', text: ANSWER_SYSTEM_TEXT, cache_control: { type: 'ephemeral' } }] })
-    : ['system', ANSWER_SYSTEM_TEXT];
+// cache_control lets OpenRouter providers that support prompt caching reuse
+// the long, static system prompt across requests.
+const answerSystemMessage = new SystemMessage({ content: [{ type: 'text', text: ANSWER_SYSTEM_TEXT, cache_control: { type: 'ephemeral' } }] });
 
 const answerPrompt = ChatPromptTemplate.fromMessages([
     answerSystemMessage,
@@ -372,11 +371,7 @@ Rules
    - Once sufficient, stop calling tools and answer.`;
 
         const messages = [
-            new SystemMessage(
-                LLM_PROVIDER === 'openrouter'
-                    ? { content: [{ type: 'text', text: AGENTIC_SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }] }
-                    : AGENTIC_SYSTEM_PROMPT
-            ),
+            new SystemMessage({ content: [{ type: 'text', text: AGENTIC_SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }] }),
             ...chatHistory.slice(-6),
             new HumanMessage(question),
         ];
@@ -399,7 +394,7 @@ Rules
                 { label: `Agent step ${steps}`, ...retryOptions }
             );
             if (!result.ok) {
-                throw new Error(`Gemini agent failed: ${result.message}`);
+                throw new Error(`Agent model call failed: ${result.message}`);
             }
 
             const ai = result.value;
@@ -552,7 +547,7 @@ Rules
                     const ctx = parsed.content;
                     console.log(`Using full content of page ${pageNum}.`);
                     const context = ctx;
-                    console.log('Generating answer with Gemini...');
+                    console.log('Generating answer...');
                     const payload = { context, question, chat_history: chatHistory.slice(-6) };
                     let answerResult;
                     if (streaming) {
@@ -588,7 +583,7 @@ Rules
                         );
                     }
                     if (!answerResult.ok) {
-                        throw new Error(`Gemini answer failed: ${answerResult.message}`);
+                        throw new Error(`Answer generation failed: ${answerResult.message}`);
                     }
                     const answer = answerResult.value || FALLBACK_ANSWER;
                     const finalAnswer = answer.trim() ? answer : FALLBACK_ANSWER;
@@ -655,7 +650,7 @@ Rules
             })
             .join('\n\n---\n\n');
 
-        console.log('Generating answer with Gemini...');
+        console.log('Generating answer...');
         const payload = { context, question, chat_history: recentHistory };
         let answerResult;
 
@@ -693,7 +688,7 @@ Rules
         }
 
         if (!answerResult.ok) {
-            throw new Error(`Gemini answer failed: ${answerResult.message}`);
+            throw new Error(`Answer generation failed: ${answerResult.message}`);
         }
 
         const answer = answerResult.value || FALLBACK_ANSWER;

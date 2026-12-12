@@ -1,27 +1,33 @@
 import 'dotenv/config';
-import { GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI } from '@langchain/google-genai';
 import { ChatOpenAI, OpenAIEmbeddings } from '@langchain/openai';
 import { Pinecone } from '@pinecone-database/pinecone';
 
-// Provider selection: 'gemini' (default) or 'openrouter'
-export const LLM_PROVIDER = (process.env.LLM_PROVIDER || 'gemini').toLowerCase();
+// All models (chat, embeddings, entity extraction) are served by OpenRouter
+// through its OpenAI-compatible API. Only OPENROUTER_API_KEY is needed.
+const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
 
-const isOpenRouter = LLM_PROVIDER === 'openrouter';
+if (process.env.LLM_PROVIDER && process.env.LLM_PROVIDER.trim().toLowerCase() !== 'openrouter') {
+    console.warn(
+        `LLM_PROVIDER="${process.env.LLM_PROVIDER}" is ignored: this app only uses OpenRouter. ` +
+        'Pick any model available on OpenRouter with OPENROUTER_CHAT_MODEL / OPENROUTER_EMBEDDING_MODEL.'
+    );
+}
 
 // Model names — overridable via env for easy experimentation.
 export const EMBEDDING_MODEL = process.env.EMBEDDING_MODEL ||
     process.env.OPENROUTER_EMBEDDING_MODEL ||
-    (isOpenRouter ? 'perplexity/pplx-embed-v1-0.6b' : 'gemini-embedding-001');
+    'perplexity/pplx-embed-v1-0.6b';
 
-export const EMBEDDING_DIMENSION = Number(process.env.EMBEDDING_DIMENSION) || (isOpenRouter ? 1024 : 3072);
+// Must match the Pinecone index dimension (1024 for the default embedding model).
+export const EMBEDDING_DIMENSION = Number(process.env.EMBEDDING_DIMENSION) || 1024;
 
 export const INDEX_METRIC = 'cosine';
 
 export const CHAT_MODEL = process.env.CHAT_MODEL ||
     process.env.OPENROUTER_CHAT_MODEL ||
-    (isOpenRouter ? 'inclusionai/ling-3.0-flash' : 'gemini-3.8-flash');
+    'inclusionai/ling-3.0-flash';
 
-export const DEFAULT_SCORE_THRESHOLD = isOpenRouter ? 0.1 : 0.5;
+export const DEFAULT_SCORE_THRESHOLD = 0.1;
 export const DEFAULT_TOP_K = Number(process.env.TOP_K) || 6;
 export const DEFAULT_MAX_HISTORY_MESSAGES = 10;
 
@@ -62,8 +68,7 @@ export function requireEnv(name) {
 }
 
 export function getProviderEnv() {
-    if (isOpenRouter) return requireEnv('OPENROUTER_API_KEY');
-    return requireEnv('GEMINI_API_KEY');
+    return requireEnv('OPENROUTER_API_KEY');
 }
 
 export function getIndexName() {
@@ -123,35 +128,28 @@ const EXPLICIT_DIMENSION = process.env.EMBEDDING_DIMENSION
     ? Number(process.env.EMBEDDING_DIMENSION)
     : null;
 
-// Gemini embeddings are optimized differently for stored passages and for
-// search queries; using the matching task type on each side improves recall.
-const GEMINI_TASK_TYPES = { document: 'RETRIEVAL_DOCUMENT', query: 'RETRIEVAL_QUERY' };
+function openRouterConfiguration() {
+    return {
+        baseURL: OPENROUTER_BASE_URL,
+        defaultHeaders: {
+            'HTTP-Referer': 'https://github.com/avin-tomy/RagProject',
+            'X-Title': 'RAG Studio',
+            'X-OpenRouter-Cache': 'true',
+        },
+    };
+}
 
 /**
- * @param {{ purpose?: 'document' | 'query' }} [options]
+ * @param {{ purpose?: 'document' | 'query' }} [_options] accepted for call-site
+ *   clarity; OpenRouter embedding models use one mode for both.
  */
-export function createEmbeddingModel({ purpose } = {}) {
-    if (isOpenRouter) {
-        return new OpenAIEmbeddings({
-            apiKey: requireEnv('OPENROUTER_API_KEY'),
-            model: EMBEDDING_MODEL,
-            encodingFormat: 'float',
-            ...(EXPLICIT_DIMENSION ? { dimensions: EXPLICIT_DIMENSION } : {}),
-            configuration: {
-                baseURL: 'https://openrouter.ai/api/v1',
-                defaultHeaders: {
-                    'HTTP-Referer': 'https://github.com/avin-tomy/RagProject',
-                    'X-Title': 'RAG Studio',
-                    'X-OpenRouter-Cache': 'true',
-                },
-            },
-        });
-    }
-    return new GoogleGenerativeAIEmbeddings({
-        apiKey: requireEnv('GEMINI_API_KEY'),
+export function createEmbeddingModel(_options = {}) {
+    return new OpenAIEmbeddings({
+        apiKey: requireEnv('OPENROUTER_API_KEY'),
         model: EMBEDDING_MODEL,
-        ...(GEMINI_TASK_TYPES[purpose] ? { taskType: GEMINI_TASK_TYPES[purpose] } : {}),
-        ...(EXPLICIT_DIMENSION ? { outputDimensionality: EXPLICIT_DIMENSION } : {}),
+        encodingFormat: 'float',
+        ...(EXPLICIT_DIMENSION ? { dimensions: EXPLICIT_DIMENSION } : {}),
+        configuration: openRouterConfiguration(),
     });
 }
 
@@ -164,51 +162,21 @@ export function createRewriteModel() {
 }
 
 export function createExtractionModel() {
-    if (isOpenRouter) {
-        return new ChatOpenAI({
-            apiKey: requireEnv('OPENROUTER_API_KEY'),
-            model: process.env.EXTRACTION_MODEL?.trim() || CHAT_MODEL,
-            temperature: 0,
-            configuration: {
-                baseURL: 'https://openrouter.ai/api/v1',
-                defaultHeaders: {
-                    'HTTP-Referer': 'https://github.com/avin-tomy/RagProject',
-                    'X-Title': 'RAG Studio',
-                    'X-OpenRouter-Cache': 'true',
-                },
-            },
-            modelKwargs: { response_format: { type: 'json_object' } },
-        });
-    }
-    const model = process.env.EXTRACTION_MODEL?.trim() || CHAT_MODEL;
-    return new ChatGoogleGenerativeAI({
-        apiKey: requireEnv('GEMINI_API_KEY'),
-        model,
+    return new ChatOpenAI({
+        apiKey: requireEnv('OPENROUTER_API_KEY'),
+        model: process.env.EXTRACTION_MODEL?.trim() || CHAT_MODEL,
         temperature: 0,
-        responseMimeType: 'application/json',
+        configuration: openRouterConfiguration(),
+        modelKwargs: { response_format: { type: 'json_object' } },
     });
 }
 
 function createChatModelWithTemp(temperature) {
-    if (isOpenRouter) {
-        return new ChatOpenAI({
-            apiKey: requireEnv('OPENROUTER_API_KEY'),
-            model: CHAT_MODEL,
-            temperature,
-            configuration: {
-                baseURL: 'https://openrouter.ai/api/v1',
-                defaultHeaders: {
-                    'HTTP-Referer': 'https://github.com/avin-tomy/RagProject',
-                    'X-Title': 'RAG Studio',
-                    'X-OpenRouter-Cache': 'true',
-                },
-            },
-        });
-    }
-    return new ChatGoogleGenerativeAI({
-        apiKey: requireEnv('GEMINI_API_KEY'),
+    return new ChatOpenAI({
+        apiKey: requireEnv('OPENROUTER_API_KEY'),
         model: CHAT_MODEL,
         temperature,
+        configuration: openRouterConfiguration(),
     });
 }
 

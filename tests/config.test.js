@@ -14,11 +14,10 @@ import {
     EMBEDDING_DIMENSION,
     INDEX_METRIC,
     CHAT_MODEL,
-    LLM_PROVIDER,
 } from '../src/config.js';
 
 const MANAGED_ENV = [
-    'GEMINI_API_KEY',
+    'OPENROUTER_API_KEY',
     'PINECONE_API_KEY',
     'PINECONE_INDEX_NAME',
     'SCORE_THRESHOLD',
@@ -49,16 +48,14 @@ function withEnv(overrides, fn) {
 }
 
 test('models are declared in one place', () => {
-    const expectedChatModel = LLM_PROVIDER === 'openrouter'
-        ? 'inclusionai/ling-3.0-flash'
-        : 'gemini-3.8-flash';
+    const expectedChatModel = process.env.CHAT_MODEL || process.env.OPENROUTER_CHAT_MODEL || 'inclusionai/ling-3.0-flash';
     assert.equal(CHAT_MODEL, expectedChatModel);
-    assert.equal(EMBEDDING_DIMENSION, LLM_PROVIDER === 'openrouter' ? 1024 : 3072);
+    assert.equal(EMBEDDING_DIMENSION, Number(process.env.EMBEDDING_DIMENSION) || 1024);
     assert.equal(INDEX_METRIC, 'cosine');
 });
 
 test('answer and rewrite models share the chat model with different temperatures', () => {
-    withEnv({ GEMINI_API_KEY: 'dummy-key' }, () => {
+    withEnv({ OPENROUTER_API_KEY: 'dummy-key' }, () => {
         const answerModel = createChatModel();
         const rewriteModel = createRewriteModel();
 
@@ -70,20 +67,20 @@ test('answer and rewrite models share the chat model with different temperatures
 });
 
 test('requireEnv rejects missing, blank, and whitespace-only values', () => {
-    withEnv({ GEMINI_API_KEY: undefined }, () => {
-        assert.throws(() => requireEnv('GEMINI_API_KEY'), /GEMINI_API_KEY is not set in \.env/);
+    withEnv({ OPENROUTER_API_KEY: undefined }, () => {
+        assert.throws(() => requireEnv('OPENROUTER_API_KEY'), /OPENROUTER_API_KEY is not set in \.env/);
     });
-    withEnv({ GEMINI_API_KEY: '' }, () => {
-        assert.throws(() => requireEnv('GEMINI_API_KEY'), /GEMINI_API_KEY is not set in \.env/);
+    withEnv({ OPENROUTER_API_KEY: '' }, () => {
+        assert.throws(() => requireEnv('OPENROUTER_API_KEY'), /OPENROUTER_API_KEY is not set in \.env/);
     });
-    withEnv({ GEMINI_API_KEY: '   ' }, () => {
-        assert.throws(() => requireEnv('GEMINI_API_KEY'), /GEMINI_API_KEY is not set in \.env/);
+    withEnv({ OPENROUTER_API_KEY: '   ' }, () => {
+        assert.throws(() => requireEnv('OPENROUTER_API_KEY'), /OPENROUTER_API_KEY is not set in \.env/);
     });
 });
 
 test('requireEnv trims a valid value', () => {
-    withEnv({ GEMINI_API_KEY: '  secret-key  ' }, () => {
-        assert.equal(requireEnv('GEMINI_API_KEY'), 'secret-key');
+    withEnv({ OPENROUTER_API_KEY: '  secret-key  ' }, () => {
+        assert.equal(requireEnv('OPENROUTER_API_KEY'), 'secret-key');
     });
 });
 

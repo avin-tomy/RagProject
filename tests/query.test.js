@@ -348,7 +348,7 @@ test('a failed answer rejects and leaves history untouched', async (t) => {
     });
     const session = createChatSession({ vectorStore, model });
 
-    await assert.rejects(() => session.chatting('What is Node.js?'), /Gemini answer failed/);
+    await assert.rejects(() => session.chatting('What is Node.js?'), /Answer generation failed/);
     assert.equal(session.chatHistory.length, 0);
 });
 

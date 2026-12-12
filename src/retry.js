@@ -18,7 +18,7 @@ const PERMANENT_ERROR_PATTERNS = [
 ];
 
 // Transient problems are worth retrying: rate limits, timeouts, network blips
-// and 5xx responses from Gemini or Pinecone.
+// and 5xx responses from OpenRouter or Pinecone.
 const RETRYABLE_ERROR_PATTERNS = [
     /\b429\b/,
     /rate limit/i,

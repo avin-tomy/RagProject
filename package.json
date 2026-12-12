@@ -1,7 +1,7 @@
 {
   "name": "node-pdf-rag",
   "version": "1.0.0",
-  "description": "PDF RAG demo using Gemini embeddings and Pinecone",
+  "description": "PDF RAG app using OpenRouter models and Pinecone",
   "private": true,
   "type": "module",
   "main": "src/server.js",
@@ -19,7 +19,7 @@
     "rag",
     "langchain",
     "pinecone",
-    "gemini"
+    "openrouter"
   ],
   "author": "",
   "license": "ISC",
@@ -28,7 +28,6 @@
   },
   "dependencies": {
     "@langchain/core": "^1.1.13",
-    "@langchain/google-genai": "^2.1.8",
     "@langchain/openai": "^1.8.4",
     "@langchain/pinecone": "^1.0.1",
     "@langchain/textsplitters": "^1.0.1",
