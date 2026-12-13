@@ -9,6 +9,7 @@ import {
     assertIndexCompatible,
     isNotFoundError,
     createChatModel,
+    createExtractionModel,
     DEFAULT_SCORE_THRESHOLD,
     EMBEDDING_DIMENSION,
     INDEX_METRIC,
@@ -22,6 +23,7 @@ const MANAGED_ENV = [
     'SCORE_THRESHOLD',
     'PINECONE_CLOUD',
     'PINECONE_REGION',
+    'EXTRACTION_REASONING',
 ];
 
 function withEnv(overrides, fn) {
@@ -158,4 +160,13 @@ test('isNotFoundError recognizes Pinecone not-found errors', () => {
     assert.equal(isNotFoundError(new Error('404 Not Found')), true);
     assert.equal(isNotFoundError(new Error('401 Unauthorized')), false);
     assert.equal(isNotFoundError('plain string'), false);
+});
+
+test('the extraction model reasons unless EXTRACTION_REASONING=false', () => {
+    withEnv({ OPENROUTER_API_KEY: 'dummy-key', EXTRACTION_REASONING: undefined }, () => {
+        assert.equal(createExtractionModel().modelKwargs.reasoning, undefined);
+    });
+    withEnv({ OPENROUTER_API_KEY: 'dummy-key', EXTRACTION_REASONING: 'false' }, () => {
+        assert.deepEqual(createExtractionModel().modelKwargs.reasoning, { enabled: false });
+    });
 });

@@ -324,3 +324,20 @@ test('kinship reports legal and biological views, gender, unnamed shared parents
         /Okafor is Adaeze's nephew, and Adaeze is Daniel's spouse \(Okafor → Emeka → the unnamed parent\(s\) of Adaeze and Emeka/);
     assert.equal(describeKinship(family, 'Edmund', 'Peter', { kinds: new Set(['parent', 'adoptive']) }).relation, 'grandfather');
 });
+
+test('family labels only connect people, and never a bare surname', async () => {
+    const { dropImpossibleRelations } = await import('../src/graph/graphNormalize.js');
+    const rel = (from, fromType, type, to, toType) => ({ from, fromType, type, to, toType });
+    const kept = dropImpossibleRelations([
+        rel('Priya Raghavan', 'Person', 'PARENT_OF', 'Marchetti Collection', 'Work'),
+        rel('Leila Rahimi', 'Person', 'PARENT_OF', 'Haddad', 'Person'),
+        rel('Farid Haddad', 'Person', 'SIBLING_OF', 'Leila Rahimi', 'Person'),
+        rel('Priya Raghavan', 'Person', 'OWNS', 'Marchetti Collection', 'Work'),
+        rel('Zara', 'Person', 'PARENT_OF', 'Talia', 'Person'),
+    ]);
+    assert.deepEqual(kept.map((r) => `${r.from} ${r.type} ${r.to}`), [
+        'Farid Haddad SIBLING_OF Leila Rahimi',
+        'Priya Raghavan OWNS Marchetti Collection',
+        'Zara PARENT_OF Talia',
+    ]);
+});

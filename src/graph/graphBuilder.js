@@ -9,6 +9,7 @@ import {
     dropContradictions,
     dropExtraParents,
     dropRedundantParentage,
+    dropImpossibleRelations,
     isValueType,
     isDescriptivePersonName,
     stripParenthetical,
@@ -28,8 +29,11 @@ const MAX_GLOSSARY_ENTRIES = 40;
 const MAX_PASSAGE_CHARS = 4000;
 // Passages shorter than this carry too little to extract.
 const MIN_CHUNK_LEN = 100;
-// Passages per extraction call. Dense passages (family trees, ownership
-// tables) produce long replies; small batches keep the JSON intact.
+// Passages per extraction call. A reasoning model spends roughly the same
+// 20-30k reasoning tokens per call however many passages it gets, and the
+// provider's token throughput bounds build time, so fewer calls are faster
+// (1 per call took 45 min for 66 passages, 2 per call 12 min). More than 2
+// pushes reasoning plus JSON past the 32k output limit and truncates replies.
 const DEFAULT_BATCH_SIZE = 2;
 
 /**
@@ -332,7 +336,7 @@ export async function buildKnowledgeGraph({ tenantKey, documentId, chunks, total
             }));
         }
     }
-    const aggregated = aggregateRelations(allRelations);
+    const aggregated = aggregateRelations(dropImpossibleRelations(allRelations));
     const relations = dropExtraParents(dropRedundantParentage(dropContradictions(aggregated)));
 
     // ---- 3. Write -----------------------------------------------------------

@@ -212,3 +212,26 @@ export function dropRedundantParentage(relations) {
     const parent = new Set(relations.filter((r) => r.type === 'PARENT_OF').map((r) => `${r.from}|${r.to}`));
     return relations.filter((r) => !(r.type === 'BIOLOGICAL_PARENT_OF' && parent.has(`${r.from}|${r.to}`)));
 }
+
+// Labels that only make sense between two people.
+const PERSON_ONLY = new Set(['PARENT_OF', 'ADOPTED', 'BIOLOGICAL_PARENT_OF', 'STEP_PARENT_OF', 'GRANDPARENT_OF',
+    'AUNT_OR_UNCLE_OF', 'ANCESTOR_OF', 'SPOUSE_OF', 'DIVORCED_FROM', 'SIBLING_OF', 'HALF_SIBLING_OF',
+    'STEP_SIBLING_OF', 'COUSIN_OF', 'PARTNER_OF']);
+
+/**
+ * Drop relations whose endpoints cannot have that relation: a family link
+ * to something that is not a person ("PARENT_OF Marchetti Collection"), or
+ * to a surname used as a person ("Leila Rahimi PARENT_OF Haddad", from
+ * "née Haddad").
+ */
+export function dropImpossibleRelations(relations) {
+    const people = relations.flatMap((r) => [[r.from, r.fromType], [r.to, r.toType]]).filter(([, t]) => t === 'Person').map(([n]) => n);
+    const full = people.filter((n) => /\s/.test(n));
+    const first = new Set(full.map((n) => String(n).split(/\s+/)[0].toLowerCase()));
+    const last = new Set(full.map((n) => String(n).split(/\s+/).at(-1).toLowerCase()));
+    const surnameOnly = (n) => !/\s/.test(n) && last.has(n.toLowerCase()) && !first.has(n.toLowerCase());
+    return relations.filter((r) => {
+        if (!PERSON_ONLY.has(r.type)) return true;
+        return r.fromType === 'Person' && r.toType === 'Person' && !surnameOnly(r.from) && !surnameOnly(r.to);
+    });
+}

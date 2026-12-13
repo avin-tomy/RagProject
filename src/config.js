@@ -153,13 +153,28 @@ export function createChatModel() {
     });
 }
 
+/**
+ * Model for knowledge-graph extraction and people resolution.
+ *
+ * Reasoning ("thinking") is on by default because it decides graph quality:
+ * without it, ling-3.0-flash reversed many family relations (e.g. a son
+ * recorded as his father's biological parent) and linked people to objects.
+ * It is also what makes graph builds slow: ~90% of each call is hidden
+ * reasoning (20-32k output tokens for ~2k of JSON, 60-110 s per call).
+ * EXTRACTION_REASONING=false builds about 5x faster with a noticeably less
+ * accurate graph.
+ */
 export function createExtractionModel() {
+    const reasoning = String(process.env.EXTRACTION_REASONING || '').trim().toLowerCase() !== 'false';
     return new ChatOpenAI({
         apiKey: requireEnv('OPENROUTER_API_KEY'),
         model: process.env.EXTRACTION_MODEL?.trim() || CHAT_MODEL,
         temperature: 0,
         configuration: openRouterConfiguration(),
-        modelKwargs: { response_format: { type: 'json_object' } },
+        modelKwargs: {
+            response_format: { type: 'json_object' },
+            ...(reasoning ? {} : { reasoning: { enabled: false } }),
+        },
     });
 }
 
