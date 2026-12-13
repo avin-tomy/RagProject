@@ -1,11 +1,11 @@
 import fs from 'node:fs';
-import { Pdf } from './models/Pdf.js';
-import { Chunk, saveChunks, loadChunks } from './models/Chunk.js';
-import { indexing } from './indexing.js';
-import { buildKnowledgeGraph } from './graphBuilder.js';
-import * as graph from './graph.js';
-import { createPineconeClient, FAILED_UPLOAD_RETENTION_DAYS } from './config.js';
-import { namespaceIndex, deleteDocumentVectors, fetchDocumentChunks } from './vectorIndex.js';
+import { Pdf } from '../models/Pdf.js';
+import { Chunk, saveChunks, loadChunks } from '../models/Chunk.js';
+import { indexing } from '../ingestion/indexing.js';
+import { buildKnowledgeGraph } from '../graph/graphBuilder.js';
+import * as graph from '../graph/graph.js';
+import { createPineconeClient, FAILED_UPLOAD_RETENTION_DAYS } from '../config.js';
+import { namespaceIndex, deleteDocumentVectors, fetchDocumentChunks } from '../retrieval/vectorIndex.js';
 
 const RESTART_LOST_FILE = 'Indexing was interrupted by a server restart and the uploaded file is no longer available. Please upload it again.';
 

@@ -12,11 +12,11 @@ import {
     getProviderEnv,
     EMBEDDING_DIMENSION,
     INDEX_METRIC,
-} from './config.js';
+} from '../config.js';
 import { chunkPages, cleanPageText, isTableOfContents, removeRepeatedLines, CHUNK_SIZE } from './chunking.js';
 import { loadPdfPages } from './pdfLoader.js';
-import * as graph from './graph.js';
-import { deleteDocumentVectors } from './vectorIndex.js';
+import * as graph from '../graph/graph.js';
+import { deleteDocumentVectors } from '../retrieval/vectorIndex.js';
 
 import {
     withRetry,
@@ -25,9 +25,9 @@ import {
     sleep,
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RETRY_BASE_DELAY_MS,
-} from './retry.js';
+} from '../utils/retry.js';
 
-const INDEX_USAGE = `Usage: node indexing.js [pdfPath] [options]
+export const INDEX_USAGE = `Usage: npm run index -- <pdfPath> [options]
 
 Index a PDF into Pinecone. Without a path, Pdf/Node.pdf in this directory is used.
 
@@ -584,7 +584,7 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
         report('vectors', 100);
         report('graph', 0);
         try {
-            const { buildKnowledgeGraph } = await import('./graphBuilder.js');
+            const { buildKnowledgeGraph } = await import('../graph/graphBuilder.js');
             await buildKnowledgeGraph({
                 indexName: namespace || indexName,
                 docName: pdfFileName,
@@ -611,28 +611,4 @@ export async function indexing({ pdfPath, dryRun = false, indexName: indexNameOv
         }
         console.log(`Indexing complete: ${verification.count} chunks stored in Pinecone`);
     }
-}
-
-// Module used as a library by the web server.
-
-import { fileURLToPath } from 'node:url';
-import { pathToFileURL } from 'node:url';
-
-if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
-    const { pdfPath, dryRun, help } = parseIndexArgs(process.argv.slice(2));
-    if (help) {
-        console.log(INDEX_USAGE);
-        process.exit(0);
-    }
-    const resolved = pdfPath ? resolvePdfPath(pdfPath) : null;
-    if (!resolved) {
-        console.error(`A PDF path is required\n\n${INDEX_USAGE}`);
-        process.exit(1);
-    }
-    indexing({ pdfPath: resolved, dryRun }).then(() => {
-        process.exit(process.exitCode || 0);
-    }).catch((err) => {
-        console.error(err.message || err);
-        process.exit(1);
-    });
 }

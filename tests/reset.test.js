@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseResetArgs, resetIndex } from '../src/reset.js';
+import { parseResetArgs, resetIndex } from '../scripts/reset.js';
 import { EMBEDDING_DIMENSION, INDEX_METRIC } from '../src/config.js';
 
 function silenceConsole(t) {

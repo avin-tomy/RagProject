@@ -7,7 +7,7 @@ import {
     CHUNK_SIZE,
     CHUNK_OVERLAP,
     MIN_CHUNK_SIZE,
-} from '../src/chunking.js';
+} from '../src/ingestion/chunking.js';
 
 function silenceConsole(t) {
     const originals = {};

@@ -13,7 +13,7 @@ import {
     chunkStats,
     clearIndexVectors,
     INDEX_BATCH_SIZE,
-} from '../src/indexing.js';
+} from '../src/ingestion/indexing.js';
 import { EMBEDDING_DIMENSION, INDEX_METRIC } from '../src/config.js';
 
 function silenceConsole(t) {

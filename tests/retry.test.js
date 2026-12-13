@@ -5,7 +5,7 @@ import {
     isRetryableError,
     errorMessage,
     validateRetryOptions,
-} from '../src/retry.js';
+} from '../src/utils/retry.js';
 
 const failure = (message, extra = {}) => Object.assign(new Error(message), extra);
 

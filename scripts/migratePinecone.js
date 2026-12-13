@@ -1,11 +1,11 @@
 import 'dotenv/config';
 import mongoose from 'mongoose';
 import { pathToFileURL } from 'node:url';
-import { createPineconeClient, getSharedIndexName, isNotFoundError } from './config.js';
-import { ensurePineconeIndex } from './indexing.js';
-import { sleep } from './retry.js';
+import { createPineconeClient, getSharedIndexName, isNotFoundError } from '../src/config.js';
+import { ensurePineconeIndex } from '../src/ingestion/indexing.js';
+import { sleep } from '../src/utils/retry.js';
 
-const USAGE = `Usage: node src/migratePinecone.js [--dry-run] [--delete-old]
+const USAGE = `Usage: npm run migrate:pinecone -- [--dry-run] [--delete-old]
 
 Copy every user's legacy per-user Pinecone index ("rag-xxxxxxxxxxxx") into
 their namespace of the shared index (PINECONE_INDEX_NAME, default "rag-shared").
@@ -120,7 +120,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
         let knownNamespaces = null;
         if (process.env.MONGODB_URI) {
             await mongoose.connect(process.env.MONGODB_URI);
-            const { User } = await import('./models/User.js');
+            const { User } = await import('../src/models/User.js');
             knownNamespaces = new Set((await User.find().select('pineconeIndexName').lean()).map((u) => u.pineconeIndexName));
         }
         const results = await migrateToSharedIndex({ ...opts, knownNamespaces });

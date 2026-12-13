@@ -3,10 +3,10 @@ import {
     getIndexName,
     assertIndexCompatible,
     isNotFoundError,
-} from './config.js';
-import { verifyIndexedCount, clearIndexVectors } from './indexing.js';
+} from '../src/config.js';
+import { verifyIndexedCount, clearIndexVectors } from '../src/ingestion/indexing.js';
 
-const RESET_USAGE = `Usage: node reset.js [--yes]
+const RESET_USAGE = `Usage: npm run reset -- [--yes]
 
 Delete every vector from the configured Pinecone index.
 This is destructive and cannot be undone.
@@ -79,7 +79,7 @@ export async function resetIndex({ yes = false, pinecone, indexName } = {}) {
     return { reset: true, count: verification.count };
 }
 
-// Module used as a library by the web server.
+// Run directly from the command line (npm run reset); the functions above are also imported by tests.
 
 import { pathToFileURL } from 'node:url';
 

@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createJobQueue } from '../src/jobQueue.js';
+import { createJobQueue } from '../src/jobs/jobQueue.js';
 import { createLimiter } from '../src/utils/limiter.js';
-import { createChunkCache } from '../src/chunkCache.js';
+import { createChunkCache } from '../src/retrieval/chunkCache.js';
 import { assignDisplayNames } from '../src/utils/displayNames.js';
-import { listDocumentVectorIds, deleteDocumentVectors, fetchDocumentChunks } from '../src/vectorIndex.js';
-import { migrateToSharedIndex, parseMigrateArgs } from '../src/migratePinecone.js';
+import { listDocumentVectorIds, deleteDocumentVectors, fetchDocumentChunks } from '../src/retrieval/vectorIndex.js';
+import { migrateToSharedIndex, parseMigrateArgs } from '../scripts/migratePinecone.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
 

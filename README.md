@@ -165,7 +165,7 @@ npm run dev      # http://localhost:5173
 npm run build    # production build
 ```
 
-Features: login/signup, multi-file PDF upload (drag-and-drop, up to 10 at a time, 25 MB each), queue position, retry for failed uploads, per-PDF indexing progress (Vector DB + Graph DB bars), document filter pills, chat with markdown rendering + citations, "Build Graph" on-demand, remove (cleans vectors + graph), clear chat, export as PDF.
+Features: login/signup, multi-file PDF upload (drag-and-drop, up to 10 at a time, 25 MB each), queue position, retry for failed uploads, per-PDF indexing progress (Vector DB + Graph DB bars), document filter pills, chat with markdown rendering + citations, "Build Graph" on-demand, remove (cleans vectors, chunks and graph), clear chat.
 
 ## Deployment (Railway)
 
@@ -176,35 +176,45 @@ npm start        # starts backend (serves frontend + API)
 
 Set all env vars in Railway dashboard (set `PINECONE_INDEX_NAME` explicitly so every deploy uses the same shared index). The `railway.json` handles build/deploy. The backend serves the frontend from `frontend/dist`.
 
-## Files
+## Project structure
 
 ```
-src/           Backend source
-  config.js     Env validation, models, constants, compatibility checks
-  retry.js      Shared retry/backoff helpers
-  chunking.js   Cross-page, content-aware chunking
-  pdfLoader.js  Page-by-page PDF text extraction
-  indexing.js   Build the index (multi-doc, graph, progress)
-  query.js      Chat session (classic + agentic, tools, citations)
-  reset.js      Delete all vectors from an index
-  tools.js      Agent tools (search, page, tables, calc, graph, compare)
-  chunkStore.js Chunk text access: reading-order pages + BM25 keyword search
-  chunkCache.js Per-user LRU cache of chunk stores
-  jobQueue.js   Background job queue (global + per-user concurrency)
-  pdfJobs.js    Indexing / graph jobs, restart recovery, chunk migration
-  vectorIndex.js  Shared-index namespace helpers (list/delete/fetch by document)
-  migratePinecone.js  Copy legacy per-user indexes into the shared index
-  graph.js      Neo4j Aura client + graph helpers
-  graphBuilder.js  Knowledge graph construction
-  entityExtractor.js  LLM entity/relation extraction
-  server.js     Express API + frontend serving
-  models/       Mongoose models (User, Pdf, Chunk)
-  middleware/   Auth middleware
-  utils/        Helpers (index name, document matcher, display names, limiter)
-tests/         node:test behavioral tests
-frontend/      React (Vite) frontend
-uploads/       Uploaded PDFs (gitignored, deleted after successful indexing)
-.env.example   Environment variable template
+src/                     Backend (Node.js, Express, ES modules)
+  server.js              Startup: config checks, databases, job queue, routes, static frontend
+  config.js              Environment, models (OpenRouter), limits, Pinecone settings
+  routes/                HTTP API
+    auth.js              /api/auth: sign up, log in, current user
+    pdfs.js              /api/pdfs: upload, list, retry, build graph, delete
+    query.js             /api/query: answer a question
+  ingestion/             PDF to chunks to vectors
+    pdfLoader.js         Page text extraction with layout analysis (tables, columns, paragraphs)
+    chunking.js          Header/footer removal, cross-page chunking
+    indexing.js          Embedding and upserting into Pinecone (per-user namespace)
+  retrieval/             Answering
+    query.js             Chat session and agent loop (tools, citations, fallbacks)
+    tools.js             Agent tools: hybrid search, pages, tables, calculator, graph tools
+    chunkStore.js        Reading-order pages and BM25 keyword search
+    chunkCache.js        Per-user LRU cache of chunk stores
+    vectorIndex.js       Namespace helpers: list, fetch and delete a document's vectors
+  graph/                 Knowledge graph (Neo4j)
+    graph.js             Connection management, schema, read-only queries, entity linking
+    graphBuilder.js      Graph construction: extraction, canonicalization, provenance
+    graphAliases.js      Abbreviation and alias resolution
+    entityExtractor.js   LLM extraction calls (server-wide concurrency limit)
+  jobs/                  Background work
+    jobQueue.js          Queue with global and per-user concurrency
+    pdfJobs.js           Indexing and graph jobs, retries, restart recovery
+  models/                Mongoose models: User, Pdf, Chunk
+  middleware/            Auth middleware
+  utils/                 Small helpers: retry, limiter, display names, document matching
+scripts/                 Command-line tools
+  index-pdf.js           npm run index -- <file.pdf> [--dry-run]
+  reset.js               npm run reset -- [--yes]
+  migratePinecone.js     npm run migrate:pinecone -- [--dry-run] [--delete-old]
+  check-syntax.js        npm run test:syntax
+tests/                   node:test behavioral tests (npm test)
+frontend/                React (Vite) single-page app, see frontend/README.md
+uploads/                 Uploaded PDFs awaiting indexing (git-ignored)
+.env.example             Environment variable template
+railway.json             Railway build and start commands
 ```
-EOF
-echo written

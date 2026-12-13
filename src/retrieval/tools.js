@@ -1,11 +1,11 @@
 import { tool } from '@langchain/core/tools';
 import { z } from 'zod';
 import neo4j from 'neo4j-driver';
-import * as graph from './graph.js';
-import { pageRange } from './utils/pageRange.js';
-import { formatScoreRange } from './utils/scoreRange.js';
-import { normalizeName } from './utils/normalize.js';
-import { withRetry } from './retry.js';
+import * as graph from '../graph/graph.js';
+import { pageRange } from '../utils/pageRange.js';
+import { formatScoreRange } from '../utils/scoreRange.js';
+import { normalizeName } from '../utils/normalize.js';
+import { withRetry } from '../utils/retry.js';
 import { reciprocalRankFusion } from './chunkStore.js';
 
 // ---------------------------------------------------------------------------

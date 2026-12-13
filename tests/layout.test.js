@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { layoutPageText } from '../src/pdfLoader.js';
-import { removeRepeatedLines } from '../src/chunking.js';
+import { layoutPageText } from '../src/ingestion/pdfLoader.js';
+import { removeRepeatedLines } from '../src/ingestion/chunking.js';
 
 // Build a PDF.js-like text item at (x, y) with a font size of 10.
 const item = (str, x, y, width = str.length * 5) => ({ str, transform: [10, 0, 0, 10, x, y], width, height: 10 });

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages';
-import { createChatSession, toolFoundContext, isBlanketRefusal, FALLBACK_ANSWER } from '../src/query.js';
+import { createChatSession, toolFoundContext, isBlanketRefusal, FALLBACK_ANSWER } from '../src/retrieval/query.js';
 
 function silenceConsole(t) {
     const originals = {};

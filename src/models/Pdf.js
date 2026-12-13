@@ -30,3 +30,14 @@ const pdfSchema = new mongoose.Schema({
 pdfSchema.index({ userId: 1, status: 1 });
 
 export const Pdf = mongoose.model('Pdf', pdfSchema);
+
+/**
+ * Knowledge-graph status of a PDF record, for the UI and the agent:
+ * building | queued | ready | incomplete | failed | none.
+ */
+export function graphState(p) {
+    if (p.phase === 'graph') return 'building';
+    if (p.phase === 'graph-queued') return 'queued';
+    if (p.graphEnabled) return p.warning ? 'incomplete' : 'ready';
+    return p.graphRequested && p.warning ? 'failed' : 'none';
+}

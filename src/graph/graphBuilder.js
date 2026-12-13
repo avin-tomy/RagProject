@@ -1,4 +1,4 @@
-import { createExtractionModel } from './config.js';
+import { createExtractionModel } from '../config.js';
 import { extractEntitiesBatch } from './entityExtractor.js';
 import * as graph from './graph.js';
 import { buildAliasResolver, findAbbreviationDefinitions } from './graphAliases.js';

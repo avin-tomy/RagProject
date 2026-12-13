@@ -5,11 +5,11 @@ import {
     acronymMatches,
     isSpecificAlias,
     buildAliasResolver,
-} from '../src/graphAliases.js';
-import { aggregateRelations, canonicalType } from '../src/graphBuilder.js';
-import { createExploreRelationshipTool, pathToHops, formatHop } from '../src/tools.js';
-import { toolFoundContext } from '../src/query.js';
-import { entitySearchQuery } from '../src/graph.js';
+} from '../src/graph/graphAliases.js';
+import { aggregateRelations, canonicalType } from '../src/graph/graphBuilder.js';
+import { createExploreRelationshipTool, pathToHops, formatHop } from '../src/retrieval/tools.js';
+import { toolFoundContext } from '../src/retrieval/query.js';
+import { entitySearchQuery } from '../src/graph/graph.js';
 
 function silenceConsole(t) {
     const original = console.log;

@@ -1,5 +1,5 @@
 import neo4j from 'neo4j-driver';
-import { GRAPH_MAX_NODES, GRAPH_MAX_RELATIONSHIPS } from './config.js';
+import { GRAPH_MAX_NODES, GRAPH_MAX_RELATIONSHIPS } from '../config.js';
 
 export const ENTITY_SEARCH_INDEX = 'entity_search';
 

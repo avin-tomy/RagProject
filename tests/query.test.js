@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RunnableLambda } from '@langchain/core/runnables';
 import { AIMessage } from '@langchain/core/messages';
-import { createChatSession, FALLBACK_ANSWER, needsRewrite, formatScoreRange } from '../src/query.js';
+import { createChatSession, FALLBACK_ANSWER, needsRewrite, formatScoreRange } from '../src/retrieval/query.js';
 import { DEFAULT_TOP_K } from '../src/config.js';
 
 function silenceConsole(t) {

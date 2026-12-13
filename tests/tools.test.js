@@ -8,10 +8,10 @@ import {
     createPageContentTool,
     createExtractTablesTool,
     findTableLines,
-} from '../src/tools.js';
-import { createChunkStore, reciprocalRankFusion, tokenize } from '../src/chunkStore.js';
+} from '../src/retrieval/tools.js';
+import { createChunkStore, reciprocalRankFusion, tokenize } from '../src/retrieval/chunkStore.js';
 import { matchDocument, isSimplePageQuestion, parsePageNumber } from '../src/utils/documentMatcher.js';
-import { canonicalType, canonicalRelation, buildEntityCanonicalizer } from '../src/graphBuilder.js';
+import { canonicalType, canonicalRelation, buildEntityCanonicalizer } from '../src/graph/graphBuilder.js';
 
 function silenceConsole(t) {
     const originals = {};
