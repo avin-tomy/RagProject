@@ -125,9 +125,10 @@ export function createQueryRouter({ chunkCache, sharedIndexName }) {
             // Always filter vectors to known, indexed documents of this user.
             const documentFilter = { documentId: { $in: documents.map((d) => d.documentId) } };
 
-            // Reconnect to Neo4j if it dropped (rate-limited), so graph tools are
-            // available whenever the database is reachable.
-            if (graph.isGraphConfigured()) await graph.ensureGraphConnected();
+            // If Neo4j is not connected (still waking up, or dropped), start a
+            // background reconnect and answer without graph tools rather than
+            // making the user wait for the database.
+            if (graph.isGraphConfigured() && !graph.getDriver()) graph.ensureGraphConnected();
 
             // Cached per user across questions; tools restrict it to `documents`.
             const chunkStore = await chunkCache.get(user._id.toString(), queryable);

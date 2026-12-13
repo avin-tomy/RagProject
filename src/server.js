@@ -95,20 +95,24 @@ try {
         console.warn('Could not migrate embedded chunks:', err.message);
     }
 
-    // Neo4j: connect now if possible, otherwise reconnect automatically later
-    // (graph jobs wait for it). The keep-alive also stops idle hosted
-    // instances from pausing.
+    // Neo4j connects in the background so the site is up immediately, even
+    // while a paused hosted instance (e.g. Aura Free) takes ~30 s to wake.
+    // Graph jobs wait for the connection; requests made before it is ready
+    // answer without graph tools. The keep-alive also stops idle instances
+    // from pausing.
     graph.configureGraph({
         uri: process.env.NEO4J_URI.trim(),
         username: process.env.NEO4J_USERNAME.trim(),
         password: process.env.NEO4J_PASSWORD,
     });
-    if (!(await graph.ensureGraphConnected({ force: true }))) {
-        console.warn(
-            'Neo4j is configured but not reachable right now (check NEO4J_URI/credentials, or resume a paused ' +
-            'Aura instance). The app keeps running; graph builds will wait and reconnect automatically.'
-        );
-    }
+    graph.ensureGraphConnected({ force: true }).then((driver) => {
+        if (!driver) {
+            console.warn(
+                'Neo4j is configured but not reachable right now (check NEO4J_URI/credentials, or resume a paused ' +
+                'Aura instance). The app keeps running; graph builds will wait and reconnect automatically.'
+            );
+        }
+    });
     graph.startKeepAlive();
 
     // Re-queue uploads and graph builds interrupted by a restart.
@@ -137,7 +141,12 @@ app.use(express.json({ limit: '1mb' }));
 app.use('/api/auth', createAuthRouter({ jwtSecret: JWT_SECRET }));
 app.use('/api/pdfs', createPdfRouter({ jobs, uploadsDir: UPLOADS_DIR }));
 app.use('/api/query', createQueryRouter({ chunkCache, sharedIndexName: SHARED_INDEX_NAME }));
-app.get('/api/health', (_req, res) => res.json({ ok: true, queue: queue.stats(), chunkCache: chunkCache.stats() }));
+app.get('/api/health', (_req, res) => res.json({
+    ok: true,
+    graphConnected: Boolean(graph.getDriver()),
+    queue: queue.stats(),
+    chunkCache: chunkCache.stats(),
+}));
 
 // Serve the built frontend (single-service deploy).
 app.use(express.static(FRONTEND_DIST));

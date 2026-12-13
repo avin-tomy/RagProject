@@ -74,9 +74,12 @@ export function createPdfRouter({ jobs, uploadsDir }) {
         }
     }
 
-    async function graphStatus() {
+    // Never wait for Neo4j here: the dashboard polls this endpoint. If it is
+    // not connected, start a (rate-limited) reconnect in the background.
+    function graphStatus() {
         const configured = graph.isGraphConfigured();
-        const connected = configured && Boolean(await graph.ensureGraphConnected());
+        const connected = configured && Boolean(graph.getDriver());
+        if (configured && !connected) graph.ensureGraphConnected();
         return { configured, connected };
     }
 
@@ -146,7 +149,7 @@ export function createPdfRouter({ jobs, uploadsDir }) {
         try {
             // Metadata only: the dashboard polls this while anything is indexing.
             const pdfs = await Pdf.find({ userId: req.user.id }).sort({ createdAt: -1 }).lean();
-            res.json({ pdfs: withDisplayNames(pdfs).map(serializePdf), graph: await graphStatus() });
+            res.json({ pdfs: withDisplayNames(pdfs).map(serializePdf), graph: graphStatus() });
         } catch (err) {
             res.status(500).json({ error: err.message });
         }
@@ -180,9 +183,9 @@ export function createPdfRouter({ jobs, uploadsDir }) {
             if (pdf.status !== 'indexed') {
                 return res.status(400).json({ error: 'The PDF must finish indexing before a graph can be built' });
             }
-            // If the database is reachable, refuse early when it is full. If it is
-            // not reachable, queue anyway: the job waits and retries.
-            if (await graph.ensureGraphConnected({ force: true })) {
+            // If the database is connected, refuse early when it is full. If it is
+            // not, queue anyway: the job connects (or waits and retries) itself.
+            if (graph.getDriver()) {
                 const capacity = await graph.checkCapacity();
                 if (!capacity.ok) return res.status(507).json({ error: capacity.message });
             }
