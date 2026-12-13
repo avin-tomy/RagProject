@@ -4,22 +4,25 @@ import { HumanMessage, AIMessage } from '@langchain/core/messages';
 import { User } from '../models/User.js';
 import { Pdf, graphState } from '../models/Pdf.js';
 import { authMiddleware } from '../middleware/auth.js';
-import { matchDocument } from '../utils/documentMatcher.js';
+import { rateLimit, formatWait } from '../middleware/rateLimit.js';
 import { withDisplayNames } from '../utils/displayNames.js';
+import { logger } from '../utils/logger.js';
 import {
     createEmbeddingModel,
     createChatModel,
-    createRewriteModel,
     createPineconeClient,
     getScoreThreshold,
     assertIndexCompatible,
     isNotFoundError,
+    QUESTIONS_PER_MINUTE,
+    QUESTIONS_PER_DAY,
 } from '../config.js';
 import { createChatSession } from '../retrieval/query.js';
 import * as graph from '../graph/graph.js';
 
 const UI_GREETING = 'Hi! Ask me anything about your indexed PDFs.';
 const NO_DOCUMENTS = 'No documents are indexed yet. Please upload a PDF first, then ask your question.';
+const MAX_QUESTION_CHARS = 4000;
 
 function sanitizeHistory(history) {
     if (!Array.isArray(history)) return [];
@@ -30,12 +33,45 @@ function sanitizeHistory(history) {
 }
 
 /**
+ * Which documents a question may use.
+ *
+ * `queryable`: the user's searchable PDFs (indexed, or indexed with a graph
+ * being built). `documents`: those narrowed to the ids selected in the UI;
+ * ids that are not among the user's queryable PDFs are ignored, so a request
+ * can never reach another user's document. Tools only see `documents`.
+ *
+ * @param {Array<object>} userPdfs the user's Pdf records, with displayName
+ * @param {unknown} selectedIds documentIds from the request body
+ */
+export function documentScope(userPdfs, selectedIds) {
+    const queryable = userPdfs
+        .filter((p) => p.status === 'indexed' || (p.status === 'indexing' && p.phase === 'graph'))
+        .map((p) => ({
+            name: p.displayName,
+            documentId: p._id.toString(),
+            pageCount: p.pageCount || 0,
+            chunkCount: p.chunkCount || 0,
+            graphState: graphState(p),
+        }));
+    const selected = new Set(Array.isArray(selectedIds) ? selectedIds.map(String) : []);
+    const chosen = queryable.filter((d) => selected.has(d.documentId));
+    return { queryable, documents: chosen.length ? chosen : queryable };
+}
+
+/**
  * /api/query: answer a question about the user's indexed PDFs.
  *
  * @param {{ chunkCache: ReturnType<import('../retrieval/chunkCache.js').createChunkCache>, sharedIndexName: string }} deps
  */
 export function createQueryRouter({ chunkCache, sharedIndexName }) {
     const router = express.Router();
+
+    // Every question costs several paid model calls.
+    const byUser = (req) => req.user.id;
+    const perMinute = rateLimit({ windowMs: 60 * 1000, max: QUESTIONS_PER_MINUTE, key: byUser,
+        message: (s) => `You are asking questions too quickly. Please wait ${formatWait(s)}.` });
+    const perDay = rateLimit({ windowMs: 24 * 60 * 60 * 1000, max: QUESTIONS_PER_DAY, key: byUser,
+        message: (s) => `You have reached the limit of ${QUESTIONS_PER_DAY} questions per day. Please try again in ${formatWait(s)}.` });
 
     // The shared index's configuration rarely changes; check it at most every
     // few minutes instead of on every question.
@@ -58,10 +94,13 @@ export function createQueryRouter({ chunkCache, sharedIndexName }) {
         return indexCheck.promise;
     }
 
-    router.post('/', authMiddleware, async (req, res) => {
+    router.post('/', authMiddleware, perMinute, perDay, async (req, res) => {
         const { question, history = [], documentIds } = req.body || {};
         if (typeof question !== 'string' || !question.trim()) {
             return res.status(400).json({ error: 'question is required' });
+        }
+        if (question.length > MAX_QUESTION_CHARS) {
+            return res.status(400).json({ error: `Questions are limited to ${MAX_QUESTION_CHARS} characters.` });
         }
         try {
             const user = await User.findById(req.user.id);
@@ -70,57 +109,24 @@ export function createQueryRouter({ chunkCache, sharedIndexName }) {
             // Only real conversation turns are sent to the model: UI-only messages
             // (the greeting, error bubbles) are dropped.
             const priorTurns = sanitizeHistory(history);
-            const reply = (answer) => res.json({
-                answer,
-                history: [...priorTurns, { role: 'user', content: question.trim() }, { role: 'assistant', content: answer }],
-            });
+            const reply = (answer) => res.json({ answer });
 
             // Documents the user may query. Display names are computed over all of
             // the user's PDFs so they match what the dashboard shows.
             const allPdfs = withDisplayNames(await Pdf.find({ userId: user._id })
                 .select('originalName createdAt status phase pageCount chunkCount graphEnabled graphRequested warning')
                 .lean());
-            const queryable = allPdfs
-                .filter((p) => p.status === 'indexed' || (p.status === 'indexing' && p.phase === 'graph'))
-                .map((p) => ({
-                    name: p.displayName,
-                    documentId: p._id.toString(),
-                    pageCount: p.pageCount || 0,
-                    chunkCount: p.chunkCount || 0,
-                    graphState: graphState(p),
-                }));
+            const { queryable, documents } = documentScope(allPdfs, documentIds);
             if (queryable.length === 0) return reply(NO_DOCUMENTS);
 
             const pinecone = createPineconeClient();
             if (!(await checkSharedIndex(pinecone))) return reply(NO_DOCUMENTS);
 
-            const embeddingModel = createEmbeddingModel({ purpose: 'query' });
+            const embeddingModel = createEmbeddingModel();
             const vectorStore = await PineconeStore.fromExistingIndex(embeddingModel, {
                 pineconeIndex: pinecone.Index(sharedIndexName),
-                namespace: user.pineconeIndexName,
+                namespace: user.tenantKey,
             });
-
-            // Agentic retrieval is the default; set AGENTIC_RAG=false to use the
-            // single-shot retrieval path instead.
-            const agentic = process.env.AGENTIC_RAG !== 'false';
-
-            // Restrict to the documents the user selected in the UI (ignoring ids
-            // that are not theirs). Tools only see this set, so the agent cannot
-            // search outside the selection.
-            let documents = queryable;
-            const selected = Array.isArray(documentIds) ? new Set(documentIds.map(String)) : null;
-            if (selected && selected.size) {
-                const chosen = documents.filter((d) => selected.has(d.documentId));
-                if (chosen.length) documents = chosen;
-            }
-
-            // In single-shot mode, narrow to one document only when the question
-            // clearly names exactly one and is not comparative. The agent makes
-            // this decision itself through the tools' "document" parameter.
-            if (!agentic && documents.length > 1) {
-                const match = matchDocument(question, documents);
-                if (match.matched) documents = [match.matched];
-            }
 
             // Always filter vectors to known, indexed documents of this user.
             const documentFilter = { documentId: { $in: documents.map((d) => d.documentId) } };
@@ -136,28 +142,20 @@ export function createQueryRouter({ chunkCache, sharedIndexName }) {
             const session = createChatSession({
                 vectorStore,
                 model: createChatModel(),
-                rewriteModel: createRewriteModel(),
                 scoreThreshold: getScoreThreshold(),
-                streaming: false, agentic, indexName: user.pineconeIndexName,
+                tenantKey: user.tenantKey,
                 documentFilter,
                 documents,
                 chunkStore,
             });
-
             session.loadHistory(priorTurns.map((m) => (
                 m.role === 'user' ? new HumanMessage(m.content) : new AIMessage(m.content)
             )));
 
-            await session.chatting(question.trim());
-
-            const last = session.chatHistory[session.chatHistory.length - 1];
-            // Return the full conversation; only the model's prompt is pruned.
-            reply((last && last.content) ? String(last.content) : '');
+            reply(await session.ask(question.trim()));
         } catch (err) {
-            console.error('Query error:', err);
-            const msg = err.message || 'Query failed';
-            const clientError = /does not exist|incompatible|dimension|SCORE_THRESHOLD|not found/i.test(msg);
-            res.status(clientError ? 400 : 500).json({ error: msg });
+            logger.error('Query error:', err);
+            res.status(500).json({ error: 'Something went wrong while answering. Please try again.' });
         }
     });
 

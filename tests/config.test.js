@@ -2,14 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     requireEnv,
-    getIndexName,
+    getSharedIndexName,
     getScoreThreshold,
     getPineconeCloud,
     getPineconeRegion,
     assertIndexCompatible,
     isNotFoundError,
     createChatModel,
-    createRewriteModel,
     DEFAULT_SCORE_THRESHOLD,
     EMBEDDING_DIMENSION,
     INDEX_METRIC,
@@ -54,15 +53,11 @@ test('models are declared in one place', () => {
     assert.equal(INDEX_METRIC, 'cosine');
 });
 
-test('answer and rewrite models share the chat model with different temperatures', () => {
+test('the chat model uses the configured model', () => {
     withEnv({ OPENROUTER_API_KEY: 'dummy-key' }, () => {
         const answerModel = createChatModel();
-        const rewriteModel = createRewriteModel();
-
         assert.equal(answerModel.model, CHAT_MODEL);
         assert.equal(answerModel.temperature, 0.3);
-        assert.equal(rewriteModel.model, CHAT_MODEL);
-        assert.equal(rewriteModel.temperature, 0);
     });
 });
 
@@ -84,21 +79,17 @@ test('requireEnv trims a valid value', () => {
     });
 });
 
-test('getIndexName accepts Pinecone-compatible names', () => {
-    for (const name of ['a', 'node-pdf-rag', 'index-123', '123']) {
-        withEnv({ PINECONE_INDEX_NAME: name }, () => {
-            assert.equal(getIndexName(), name);
-        });
+test('getSharedIndexName defaults and accepts Pinecone-compatible names', () => {
+    withEnv({ PINECONE_INDEX_NAME: undefined }, () => assert.equal(getSharedIndexName(), 'rag-shared'));
+    withEnv({ PINECONE_INDEX_NAME: '   ' }, () => assert.equal(getSharedIndexName(), 'rag-shared'));
+    for (const name of ['a', 'rag-shared', 'index-123', '123']) {
+        withEnv({ PINECONE_INDEX_NAME: name }, () => assert.equal(getSharedIndexName(), name));
     }
 });
 
-test('getIndexName rejects blank and invalid names', () => {
-    const invalid = ['   ', 'My_Index', '-leading', 'trailing-', 'UPPER', 'has space', 'a'.repeat(46)];
-
-    for (const name of invalid) {
-        withEnv({ PINECONE_INDEX_NAME: name }, () => {
-            assert.throws(() => getIndexName(), /PINECONE_INDEX_NAME/);
-        });
+test('getSharedIndexName rejects invalid names', () => {
+    for (const name of ['My_Index', '-leading', 'trailing-', 'UPPER', 'has space', 'a'.repeat(46)]) {
+        withEnv({ PINECONE_INDEX_NAME: name }, () => assert.throws(() => getSharedIndexName(), /PINECONE_INDEX_NAME/));
     }
 });
 

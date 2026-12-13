@@ -4,7 +4,6 @@ const pdfSchema = new mongoose.Schema({
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     originalName: { type: String, required: true },
     storedPath: { type: String, required: true },
-    docName: { type: String },
     size: { type: Number, required: true },
     // queued   -> waiting in the indexing queue
     // indexing -> vectors being built, or (phase "graph") graph being built
@@ -21,8 +20,8 @@ const pdfSchema = new mongoose.Schema({
     graphRequested: { type: Boolean, default: false },
     // Chunk text lives in the Chunk collection; this is just the count.
     chunkCount: { type: Number, default: 0 },
-    // Per-user key: Pinecone namespace in the shared index and Neo4j indexName.
-    indexName: { type: String, required: true },
+    // The owner's tenant key (see User.tenantKey).
+    tenantKey: { type: String, required: true },
     uploadedAt: { type: Date, default: Date.now },
     pageCount: { type: Number, default: 0 },
 }, { timestamps: true });

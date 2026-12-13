@@ -14,11 +14,10 @@ const overflowSplitter = new RecursiveCharacterTextSplitter({
     separators: ['\n', '. ', ' ', ''],
 });
 
+/** Trim trailing spaces on every line and the page as a whole. (Running
+ * headers and footers are removed earlier by removeRepeatedLines.) */
 export function cleanPageText(text) {
-    return text
-        .replace(/^\s*Version 1\.0\s*\n\s*\d+\s*\n/, '') // repeated page header
-        .replace(/[ \t]+$/gm, '')
-        .trim();
+    return String(text ?? '').replace(/[ \t]+$/gm, '').trim();
 }
 
 const EDGE_LINES = 4;

@@ -2,6 +2,8 @@ import { createExtractionModel } from '../config.js';
 import { extractEntitiesBatch } from './entityExtractor.js';
 import * as graph from './graph.js';
 import { buildAliasResolver, findAbbreviationDefinitions } from './graphAliases.js';
+import { GRAPH_CONCURRENCY } from '../config.js';
+import { logger } from '../utils/logger.js';
 
 // Evidence kept per relation (quotes, source chunks).
 const MAX_EVIDENCE_PER_RELATION = 5;
@@ -25,8 +27,8 @@ export function canonicalRelation(type) {
 
 /**
  * Decide one display name, type and alias list per entity, so "Interest Rate"
- * (Concept), "interest rate" (concept), "Repco Home Finance Limited" and
- * "RHFL" do not become disconnected nodes. Names already present in the graph
+ * (Concept), "interest rate" (concept), "World Health Organization" and
+ * "WHO" do not become disconnected nodes. Names already present in the graph
  * (from other documents) win, which links documents together.
  *
  * @param {Array<{name: string, type?: string, aliases?: string[]}>} mentions
@@ -36,6 +38,25 @@ export function canonicalRelation(type) {
  */
 export function buildEntityCanonicalizer(mentions, existing = [], { definitions = [] } = {}) {
     return buildAliasResolver(mentions, { existing, definitions, canonicalType });
+}
+
+/**
+ * Split a passage into two halves at the line break (or sentence end) closest
+ * to the middle, so neither half cuts a table row or sentence in two.
+ */
+export function splitPassage(text) {
+    const t = String(text || '').trim();
+    if (t.length < 200) return [t].filter(Boolean);
+    const mid = Math.floor(t.length / 2);
+    const candidates = [];
+    for (const re of [/\n/g, /\. /g]) {
+        for (const m of t.matchAll(re)) candidates.push(m.index + m[0].length);
+        if (candidates.length) break;
+    }
+    const cut = candidates.length
+        ? candidates.reduce((best, c) => (Math.abs(c - mid) < Math.abs(best - mid) ? c : best))
+        : mid;
+    return [t.slice(0, cut).trim(), t.slice(cut).trim()].filter(Boolean);
 }
 
 /**
@@ -65,21 +86,26 @@ export function aggregateRelations(relations) {
     }));
 }
 
+// Passages shorter than this carry too little to extract.
+const MIN_CHUNK_LEN = 100;
+
 /**
- * Build a knowledge graph for an already-indexed PDF.
- * @param {object} opts
- * @param {string} opts.indexName
- * @param {string} opts.docName
- * @param {Array<{text:string,page:number,pageEnd?:number}>} opts.chunks
- * @param {number} opts.totalPages
- * @param {function} [opts.onProgress] (phase, pct)
- * @param {number} [opts.concurrency=8]
- * @param {number} [opts.batchSize=3]
+ * Build (or rebuild) the knowledge graph of one indexed PDF.
+ *
+ * @param {{
+ *   tenantKey: string,
+ *   documentId: string,
+ *   chunks: Array<{ text: string, page?: number, pageEnd?: number }>,
+ *   totalPages?: number,
+ *   onProgress?: (pct: number) => Promise<void> | void,
+ *   concurrency?: number,   parallel extraction workers for this build
+ *   batchSize?: number,     passages per extraction call
+ * }} options
  */
-export async function buildKnowledgeGraph({ indexName, docName, documentId, chunks, totalPages, onProgress, concurrency, batchSize } = {}) {
+export async function buildKnowledgeGraph({ tenantKey, documentId, chunks, totalPages, onProgress, concurrency, batchSize } = {}) {
     const report = typeof onProgress === 'function' ? onProgress : () => {};
     if (!graph.getDriver()) {
-        throw new Error('Neo4j is not configured');
+        throw new Error('Neo4j is not connected');
     }
     // Refuse new graphs before the database runs out of space, instead of
     // failing half-way through writing one.
@@ -87,29 +113,27 @@ export async function buildKnowledgeGraph({ indexName, docName, documentId, chun
     if (!capacity.ok) {
         throw Object.assign(new Error(capacity.message), { code: 'GRAPH_FULL' });
     }
-    await graph.clearGraphDocument(indexName, documentId);
-    await graph.upsertDocument(indexName, docName, totalPages || 0, documentId);
+    await graph.clearGraphDocument(tenantKey, documentId);
+    await graph.upsertDocument(tenantKey, documentId, totalPages || 0);
 
+    // Same ids as the Pinecone vectors: "<documentId>-<chunkIndex>".
     const graphChunks = (chunks || []).map((c, i) => ({
-        id: `${docName}-${i}`,
-        text: c.text || c,
+        id: `${documentId}-${i}`,
+        text: String(c.text || ''),
         page: c.page,
         pageEnd: c.pageEnd,
         index: i,
     }));
+    await graph.batchUpsertChunks(tenantKey, documentId, graphChunks);
 
-    await graph.batchUpsertChunks(indexName, docName, graphChunks.map(gc => ({...gc, documentId: documentId || ''})));
-
-    const MIN_CHUNK_LEN = 100;
-    const CONC = Number(concurrency) || Number(process.env.GRAPH_CONCURRENCY) || 8;
+    // Workers per build; a server-wide limiter caps the total (entityExtractor.js).
+    const CONC = Number(concurrency) || GRAPH_CONCURRENCY;
     const BS = Math.max(1, Number(batchSize) || Number(process.env.GRAPH_BATCH_SIZE) || 3);
 
     // Raw extraction output per chunk; canonicalized after all batches finish.
     const extracted = [];
 
-    const candidates = graphChunks
-        .map((gc, i) => ({ gc, doc: chunks[i], i }))
-        .filter(({ doc }) => ((doc?.text || doc) || '').trim().length >= MIN_CHUNK_LEN);
+    const candidates = graphChunks.filter((gc) => gc.text.trim().length >= MIN_CHUNK_LEN);
 
     const batches = [];
     for (let i = 0; i < candidates.length; i += BS) {
@@ -127,7 +151,7 @@ export async function buildKnowledgeGraph({ indexName, docName, documentId, chun
     const extractionModel = createExtractionModel();
 
     function extractionPrompt(items) {
-        const passages = items.map((b, j) => `--- Passage ${j + 1} ---\n${String(b.doc?.text || b.doc || '').slice(0, MAX_PASSAGE_CHARS)}`).join('\n\n');
+        const passages = items.map((c, j) => `--- Passage ${j + 1} ---\n${c.text.slice(0, MAX_PASSAGE_CHARS)}`).join('\n\n');
         return `You are an information extraction engine. Given ${items.length} passages, extract entities and relations from EACH passage.
 
 Return a JSON object with this shape:
@@ -137,14 +161,14 @@ The "passages" array must have exactly ${items.length} objects, one per passage,
 
 Rules:
 - Entity types are short nouns (Organization, Person, Concept, Product, Metric, Amount, Date, Location, Regulation, Event, etc.).
-- Relation types are specific uppercase verbs (PARENT_OF, CHILD_OF, SPOUSE_OF, SIBLING_OF, ADOPTED_BY, PARTNER_OF, SUBSIDIARY_OF, OWNS_STAKE_IN, PROMOTED_BY, RATED_BY, HAS_RATING, REGULATED_BY, FUNDED_BY, BORROWS_FROM, PARTNER_OF, EMPLOYED_BY, LOCATED_IN, PART_OF, DEPENDS_ON, CAUSES, REQUIRES, DEFINES, USES, etc.). Avoid vague labels like RELATED_TO.
-- "from" is the subject and "to" is the object: "Repco Bank holds 37% of RHFL" => from "Repco Bank", type OWNS_STAKE_IN, to "Repco Home Finance Limited".
+- Relation types are specific uppercase verbs, for example: people (PARENT_OF, CHILD_OF, SPOUSE_OF, SIBLING_OF, ADOPTED_BY, EMPLOYED_BY, MEMBER_OF), organisations (SUBSIDIARY_OF, OWNS, PARTNER_OF, FUNDED_BY, REGULATED_BY, SUPPLIES), and concepts or events (PART_OF, DEPENDS_ON, CAUSES, REQUIRES, DEFINES, USES, LOCATED_IN, PRECEDES). Avoid vague labels like RELATED_TO.
+- "from" is the subject and "to" is the object: "Acme Corp owns 40% of Beta Ltd" => from "Acme Corp", type OWNS, to "Beta Ltd".
 - Capture relations between entities even when they are expressed across sentences of the same passage, and relations that link an entity to its owners, parents, regulators, counterparties, dependencies, causes and effects.
 - Extract at most 15 entities and 15 relations per passage: the most important ones.
 - Include numeric values, dates, thresholds, limits, and identifiers as entities only when they are central to a relation; skip incidental numbers.
 - Every relation's "from" and "to" must also appear in that passage's "entities".
 - Only extract entities actually present. Do not invent.
-- Use the most complete name for an entity as "name" (the full company name, not an abbreviation or pronoun) and spell it the same way every time. Put abbreviations and other names used for it in "aliases".${glossary ? `
+- Use the most complete name for an entity as "name" (the full name, not an abbreviation or pronoun) and spell it the same way every time. Put abbreviations and other names that refer only to this entity in "aliases" (not pronouns or generic phrases like "the company").${glossary ? `
 - Known abbreviations in this document (use the full name as "name"): ${glossary}` : ''}
 - "evidence" is a short quote or paraphrase from the passage that supports the relation.
 - Empty passage => {"entities":[],"relations":[]}.
@@ -164,10 +188,31 @@ ${passages}`;
 
     function record(item, data = {}) {
         extracted.push({
-            chunkId: item.gc.id,
+            chunkId: item.id,
             entities: (Array.isArray(data.entities) ? data.entities : []).filter((e) => e?.name),
             relations: (Array.isArray(data.relations) ? data.relations : []).filter((rel) => rel?.from && rel?.to && rel?.type),
         });
+    }
+
+    // Very dense passages (family tables, lists of connections) produce
+    // replies so long that the model often breaks the JSON. As a last resort,
+    // extract each half of the passage separately and merge the results.
+    async function extractInHalves(item) {
+        const halves = splitPassage(item.text);
+        if (halves.length < 2) return null;
+        const parts = [];
+        for (const half of halves) {
+            const r = parseExtraction(
+                await extractEntitiesBatch(extractionPrompt([{ ...item, text: half }]), extractionModel, { maxAttempts: 2 }),
+                1
+            );
+            if (r) parts.push(r[0]);
+        }
+        if (parts.length === 0) return null;
+        return {
+            entities: parts.flatMap((p) => (Array.isArray(p.entities) ? p.entities : [])),
+            relations: parts.flatMap((p) => (Array.isArray(p.relations) ? p.relations : [])),
+        };
     }
 
     let cursor = 0;
@@ -187,14 +232,14 @@ ${passages}`;
                     const single = batch.length > 1
                         ? parseExtraction(await extractEntitiesBatch(extractionPrompt([item]), extractionModel, { maxAttempts: 3 }), 1)
                         : null;
-                    if (single) record(item, single[0]);
+                    const data = single ? single[0] : await extractInHalves(item);
+                    if (data) record(item, data);
                     else { failedPassages++; record(item); }
                 }
             }
             doneCount += batch.length;
-            const pct = Math.round((doneCount / candidates.length) * 100);
-            report('graph', Math.min(95, pct));
-            console.log(`  Graph: processed ${Math.min(doneCount, candidates.length)}/${candidates.length} chunks`);
+            await report(Math.min(95, Math.round((doneCount / candidates.length) * 100)));
+            logger.debug(`  Graph: processed ${Math.min(doneCount, candidates.length)}/${candidates.length} chunks`);
         }
     }
     await Promise.all(Array.from({ length: CONC }, () => worker()));
@@ -209,7 +254,7 @@ ${passages}`;
         })),
         ...x.relations.flatMap((rel) => [{ name: rel.from, type: rel.fromType }, { name: rel.to, type: rel.toType }]),
     ]);
-    const existing = await graph.listEntityKeys(indexName);
+    const existing = await graph.listEntityKeys(tenantKey);
     const canon = buildEntityCanonicalizer(mentions, existing, { definitions });
     const chunkById = new Map(graphChunks.map((c) => [c.id, c]));
 
@@ -244,21 +289,19 @@ ${passages}`;
         }
     }
 
-    console.log('  Writing entities and relations to Neo4j...');
-    await graph.batchUpsertEntities(indexName, allEntities);
-    await graph.batchLinkChunkEntities(indexName, chunkEntityLinks);
+    await graph.batchUpsertEntities(tenantKey, allEntities);
+    await graph.batchLinkChunkEntities(tenantKey, chunkEntityLinks);
     const relations = aggregateRelations(allRelations);
-    await graph.batchUpsertRelations(indexName, relations, documentId);
+    await graph.batchUpsertRelations(tenantKey, relations, documentId);
 
     const uniqueEntities = new Set(allEntities.map((e) => `${e.name}||${e.type}`)).size;
-    console.log(
-        `Graph built: ${uniqueEntities} entities, ${relations.length} relations ` +
+    logger.info(
+        `Graph built for ${documentId}: ${uniqueEntities} entities, ${relations.length} relations ` +
         `(${definitions.length} abbreviations resolved) ` +
         `(skipped ${graphChunks.length - candidates.length} short chunks` +
         `${failedPassages ? `, ${failedPassages}/${candidates.length} passages could not be extracted` : ''}).`
     );
-    report('graph', 100);
-    report('done', 100);
+    await report(100);
     return {
         entities: uniqueEntities,
         relations: relations.length,

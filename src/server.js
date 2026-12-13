@@ -7,7 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { mkdirSync } from 'node:fs';
 
 import { loadChunksForPdfs } from './models/Chunk.js';
+import { renameTenantKeyFields } from './models/migrations.js';
 import {
+    getJwtSecret,
     getSharedIndexName,
     INDEX_CONCURRENCY,
     INDEX_CONCURRENCY_PER_USER,
@@ -22,6 +24,7 @@ import * as graph from './graph/graph.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createPdfRouter } from './routes/pdfs.js';
 import { createQueryRouter } from './routes/query.js';
+import { logger } from './utils/logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
@@ -33,9 +36,10 @@ mkdirSync(UPLOADS_DIR, { recursive: true });
 // depend on it. Missing credentials are a setup error, so fail fast. (A
 // configured but temporarily unreachable database is handled differently:
 // the server runs and graph builds wait and retry.)
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET || JWT_SECRET.length < 32) {
-    console.error('JWT_SECRET must be set to a strong secret of at least 32 characters');
+try {
+    getJwtSecret();
+} catch (err) {
+    console.error(err.message);
     process.exit(1);
 }
 const REQUIRED_ENV = ['MONGODB_URI', 'OPENROUTER_API_KEY', 'PINECONE_API_KEY', 'NEO4J_URI', 'NEO4J_USERNAME', 'NEO4J_PASSWORD'];
@@ -55,7 +59,7 @@ const ALLOWED_ORIGINS = (process.env.CORS_ORIGINS || '')
     .filter(Boolean);
 
 // All users share one Pinecone index; each user has their own namespace
-// (user.pineconeIndexName, also used as the user's key in Neo4j).
+// (user.tenantKey, also the scope of the user's data in Neo4j).
 const SHARED_INDEX_NAME = getSharedIndexName();
 
 // ---------- Background jobs, caches ----------
@@ -87,13 +91,9 @@ const jobs = createPdfJobs({
 // ---------- Databases ----------
 try {
     await mongoose.connect(process.env.MONGODB_URI);
-    console.log('Connected to MongoDB Atlas');
+    logger.info('Connected to MongoDB Atlas');
 
-    try {
-        await jobs.migrateEmbeddedChunks();
-    } catch (err) {
-        console.warn('Could not migrate embedded chunks:', err.message);
-    }
+    await renameTenantKeyFields();
 
     // Neo4j connects in the background so the site is up immediately, even
     // while a paused hosted instance (e.g. Aura Free) takes ~30 s to wake.
@@ -107,7 +107,7 @@ try {
     });
     graph.ensureGraphConnected({ force: true }).then((driver) => {
         if (!driver) {
-            console.warn(
+            logger.warn(
                 'Neo4j is configured but not reachable right now (check NEO4J_URI/credentials, or resume a paused ' +
                 'Aura instance). The app keeps running; graph builds will wait and reconnect automatically.'
             );
@@ -119,7 +119,7 @@ try {
     try {
         await jobs.recoverJobs();
     } catch (err) {
-        console.warn('Could not recover pending jobs:', err.message);
+        logger.warn('Could not recover pending jobs:', err.message);
     }
 } catch (err) {
     console.error('Failed to connect to MongoDB:', err.message);
@@ -128,6 +128,9 @@ try {
 
 // ---------- HTTP ----------
 const app = express();
+// Behind Railway's proxy: use the client's address (X-Forwarded-For) for
+// per-IP rate limits instead of the proxy's.
+app.set('trust proxy', 1);
 app.use(cors({
     origin: (origin, cb) => {
         if (!origin) return cb(null, true); // same-origin / curl
@@ -138,7 +141,7 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '1mb' }));
 
-app.use('/api/auth', createAuthRouter({ jwtSecret: JWT_SECRET }));
+app.use('/api/auth', createAuthRouter());
 app.use('/api/pdfs', createPdfRouter({ jobs, uploadsDir: UPLOADS_DIR }));
 app.use('/api/query', createQueryRouter({ chunkCache, sharedIndexName: SHARED_INDEX_NAME }));
 app.get('/api/health', (_req, res) => res.json({
@@ -158,11 +161,11 @@ app.use((req, res, next) => {
 });
 
 const server = app.listen(PORT, () => {
-    console.log(`RAG API listening on http://localhost:${PORT} (Pinecone index "${SHARED_INDEX_NAME}")`);
+    logger.info(`RAG API listening on http://localhost:${PORT} (Pinecone index "${SHARED_INDEX_NAME}")`);
 });
 
 async function shutdown(signal) {
-    console.log(`Received ${signal}, shutting down gracefully...`);
+    logger.info(`Received ${signal}, shutting down gracefully...`);
     await new Promise((resolve) => server.close(resolve));
     try { await mongoose.disconnect(); } catch { /* ignore */ }
     try { await graph.closeGraph(); } catch { /* ignore */ }

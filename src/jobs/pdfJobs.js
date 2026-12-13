@@ -1,11 +1,12 @@
 import fs from 'node:fs';
 import { Pdf } from '../models/Pdf.js';
 import { Chunk, saveChunks, loadChunks } from '../models/Chunk.js';
-import { indexing } from '../ingestion/indexing.js';
+import { indexPdf } from '../ingestion/indexing.js';
 import { buildKnowledgeGraph } from '../graph/graphBuilder.js';
 import * as graph from '../graph/graph.js';
 import { createPineconeClient, FAILED_UPLOAD_RETENTION_DAYS } from '../config.js';
-import { namespaceIndex, deleteDocumentVectors, fetchDocumentChunks } from '../retrieval/vectorIndex.js';
+import { namespaceIndex, deleteDocumentVectors } from '../retrieval/vectorIndex.js';
+import { logger } from '../utils/logger.js';
 
 const RESTART_LOST_FILE = 'Indexing was interrupted by a server restart and the uploaded file is no longer available. Please upload it again.';
 
@@ -42,26 +43,19 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
         await update(pdf._id, { status: 'indexing', phase: 'vectors', progress: 0, error: null, warning: null });
         const documentId = pdf._id.toString();
         try {
-            await indexing({
+            const { chunks, totalPages } = await indexPdf({
                 pdfPath: pdf.storedPath,
                 indexName: sharedIndexName,
-                namespace: pdf.indexName,
-                buildGraph: false, // graphs are queued as their own job below
+                namespace: pdf.tenantKey,
                 documentId,
                 documentName: pdf.originalName,
-                onProgress: async (phase, pct) => {
-                    if (phase === 'vectors') await update(pdf._id, { phase, progress: pct });
-                },
-                onChunks: async (chunks) => {
-                    const n = await saveChunks({ userId: pdf.userId, pdfId: pdf._id, chunks });
-                    await update(pdf._id, { chunkCount: n });
-                },
-                onTotalPages: async (totalPages) => {
-                    await update(pdf._id, { pageCount: totalPages });
-                },
+                onProgress: (pct) => update(pdf._id, { progress: pct }),
             });
+            // Chunk text is kept for keyword search, page reads and graph builds.
+            const n = await saveChunks({ userId: pdf.userId, pdfId: pdf._id, chunks });
+            await update(pdf._id, { chunkCount: n, pageCount: totalPages });
         } catch (err) {
-            console.error('Indexing failed for', documentId, err.message);
+            logger.error('Indexing failed for', documentId, err.message);
             // Keep the file so the user can retry without uploading again.
             await update(pdf._id, { status: 'failed', phase: '', error: err.message });
             return;
@@ -125,20 +119,7 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
             return;
         }
 
-        let chunks = await loadChunks(pdf._id);
-        if (chunks.length === 0) {
-            // PDFs indexed by older versions: recover chunk text from the vectors.
-            try {
-                const ns = namespaceIndex(createPineconeClient(), sharedIndexName, pdf.indexName);
-                chunks = await fetchDocumentChunks(ns, pdf._id.toString());
-                if (chunks.length) {
-                    const n = await saveChunks({ userId: pdf.userId, pdfId: pdf._id, chunks });
-                    await update(pdf._id, { chunkCount: n });
-                }
-            } catch (err) {
-                console.warn('Could not recover chunks from Pinecone:', err.message);
-            }
-        }
+        const chunks = await loadChunks(pdf._id);
         if (chunks.length === 0) {
             await update(pdf._id, { phase: 'done', warning: 'Knowledge graph not built: no stored text for this PDF. Please upload it again.' });
             return;
@@ -147,14 +128,11 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
         await update(pdf._id, { status: 'indexing', phase: 'graph', progress: 0, warning: null });
         try {
             const result = await buildKnowledgeGraph({
-                indexName: pdf.indexName,
-                docName: pdf.docName || pdf._id.toString(),
+                tenantKey: pdf.tenantKey,
                 documentId: pdf._id.toString(),
                 chunks,
                 totalPages: pdf.pageCount || 0,
-                onProgress: async (phase, pct) => {
-                    if (phase === 'graph') await update(pdf._id, { progress: pct });
-                },
+                onProgress: (pct) => update(pdf._id, { progress: pct }),
             });
             const warning = result.failedPassages
                 ? `Knowledge graph is incomplete: ${result.failedPassages} of ${result.totalPassages} passages could not be extracted ` +
@@ -165,19 +143,19 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
         } catch (err) {
             if (graph.isGraphUnavailableError(err)) {
                 // Lost the database mid-build: reconnect and rebuild later.
-                console.warn('Graph database unreachable during build of', pdf._id.toString(), '- will retry');
+                logger.warn('Graph database unreachable during build of', pdf._id.toString(), '- will retry');
                 await graph.markGraphUnavailable();
                 await waitForGraphDatabase(pdf);
                 return;
             }
-            console.error('Graph build failed for', pdf._id.toString(), err.message);
+            logger.error('Graph build failed for', pdf._id.toString(), err.message);
             await update(pdf._id, {
                 status: 'indexed', phase: 'done', progress: 100, graphEnabled: false,
                 warning: `Knowledge graph not built: ${err.message}`,
             });
         }
         if (!(await Pdf.exists({ _id: pdf._id }))) {
-            try { await graph.clearGraphDocument(pdf.indexName, pdf._id.toString()); } catch { /* ignore */ }
+            try { await graph.clearGraphDocument(pdf.tenantKey, pdf._id.toString()); } catch { /* ignore */ }
         }
     }
 
@@ -199,30 +177,19 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
         const documentId = pdf._id.toString();
         await removeFile(pdf.storedPath);
         try {
-            const ns = namespaceIndex(createPineconeClient(), sharedIndexName, pdf.indexName);
+            const ns = namespaceIndex(createPineconeClient(), sharedIndexName, pdf.tenantKey);
             await deleteDocumentVectors(ns, documentId);
         } catch (err) {
-            console.warn(`Could not delete vectors of ${documentId}:`, err.message);
+            logger.warn(`Could not delete vectors of ${documentId}:`, err.message);
         }
         await Chunk.deleteMany({ pdfId: pdf._id });
-        try { await graph.clearGraphDocument(pdf.indexName, documentId); } catch { /* ignore */ }
+        try { await graph.clearGraphDocument(pdf.tenantKey, documentId); } catch (err) {
+            logger.warn(`Could not delete graph data of ${documentId}:`, err.message);
+        }
         onDocumentsChanged(String(pdf.userId));
     }
 
     // ---- Startup --------------------------------------------------------------
-
-    /** Move chunk arrays embedded in Pdf documents into the Chunk collection. */
-    async function migrateEmbeddedChunks() {
-        let moved = 0;
-        const cursor = Pdf.collection.find({ 'chunks.0': { $exists: true } }, { projection: { chunks: 1, userId: 1 } });
-        for await (const doc of cursor) {
-            let n = await Chunk.countDocuments({ pdfId: doc._id });
-            if (n === 0) n = await saveChunks({ userId: doc.userId, pdfId: doc._id, chunks: doc.chunks });
-            await Pdf.collection.updateOne({ _id: doc._id }, { $unset: { chunks: '' }, $set: { chunkCount: n } });
-            moved++;
-        }
-        if (moved) console.log(`Moved chunks of ${moved} PDF(s) into the chunks collection.`);
-    }
 
     /** Re-enqueue work that was pending when the server stopped. */
     async function recoverJobs() {
@@ -251,7 +218,7 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
                 lost++;
             }
         }
-        if (requeued || lost) console.log(`Recovered jobs after restart: ${requeued} re-queued, ${lost} lost (file missing).`);
+        if (requeued || lost) logger.info(`Recovered jobs after restart: ${requeued} re-queued, ${lost} lost (file missing).`);
 
         // Failed uploads keep their file for "Retry" for a limited time.
         const cutoff = new Date(Date.now() - FAILED_UPLOAD_RETENTION_DAYS * 24 * 3600 * 1000);
@@ -264,7 +231,6 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
         enqueueGraph,
         queuePosition,
         cleanupDocument,
-        migrateEmbeddedChunks,
         recoverJobs,
         fileExists,
     };

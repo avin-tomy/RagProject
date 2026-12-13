@@ -142,22 +142,23 @@ export async function loadPdfPages(filePath) {
         useSystemFonts: true,
     }).promise;
 
-    const meta = await pdf.getMetadata().catch(() => null);
-    const pages = [];
-
-    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
-        const page = await pdf.getPage(pageNumber);
-        const content = await page.getTextContent();
-        if (content.items.length === 0) continue;
-
-        const text = layoutPageText(content.items);
-        if (text.trim()) pages.push({ page: pageNumber, text });
+    // The parsed document holds fonts and page data in memory until it is
+    // destroyed; without this a long-running server grows with every upload.
+    try {
+        const meta = await pdf.getMetadata().catch(() => null);
+        const pages = [];
+        for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber++) {
+            const page = await pdf.getPage(pageNumber);
+            try {
+                const content = await page.getTextContent();
+                const text = content.items.length ? layoutPageText(content.items) : '';
+                if (text.trim()) pages.push({ page: pageNumber, text });
+            } finally {
+                page.cleanup();
+            }
+        }
+        return { pages, totalPages: pdf.numPages, version, info: meta?.info };
+    } finally {
+        await pdf.destroy().catch(() => {});
     }
-
-    return {
-        pages,
-        totalPages: pdf.numPages,
-        version,
-        info: meta?.info,
-    };
 }

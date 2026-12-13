@@ -34,9 +34,8 @@ function fixedPieceSplitter(pieceSize) {
     };
 }
 
-test('cleanPageText strips the repeated page header and trailing spaces', () => {
-    const raw = '  Version 1.0\n  12\nHello world   \nSecond line\t\n';
-    assert.equal(cleanPageText(raw), 'Hello world\nSecond line');
+test('cleanPageText strips trailing spaces on each line', () => {
+    assert.equal(cleanPageText('Hello world   \nSecond line\t\n'), 'Hello world\nSecond line');
 });
 
 test('cleanPageText leaves ordinary text intact', () => {

@@ -5,7 +5,6 @@
 // on every Pinecone index type.
 
 const LIST_PAGE = 100;
-const FETCH_BATCH = 100;
 const DELETE_BATCH = 1000;
 
 /** Pinecone index handle scoped to one user's namespace. */
@@ -43,25 +42,4 @@ export async function deleteDocumentVectors(nsIndex, documentId) {
         await nsIndex.deleteMany(ids.slice(i, i + DELETE_BATCH));
     }
     return ids.length;
-}
-
-/**
- * Recover a document's chunk text from its vectors' metadata (used when the
- * chunk text is not in MongoDB, e.g. for PDFs indexed by older versions).
- */
-export async function fetchDocumentChunks(nsIndex, documentId) {
-    const ids = await listDocumentVectorIds(nsIndex, documentId);
-    const records = {};
-    for (let i = 0; i < ids.length; i += FETCH_BATCH) {
-        const fetched = await nsIndex.fetch(ids.slice(i, i + FETCH_BATCH));
-        Object.assign(records, fetched.records || {});
-    }
-    return ids
-        .map((id) => records[id])
-        .filter((rec) => rec?.metadata?.text || rec?.metadata?.pageContent)
-        .map((rec) => ({
-            text: rec.metadata.text || rec.metadata.pageContent,
-            page: rec.metadata.page,
-            pageEnd: rec.metadata.pageEnd,
-        }));
 }

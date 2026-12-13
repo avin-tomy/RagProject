@@ -1,5 +1,5 @@
-// In-memory access to the chunk text that indexing already persists (MongoDB
-// `Pdf.chunks`). It gives the agent two things vector search cannot:
+// In-memory access to the chunk text that indexing persists (the MongoDB
+// `chunks` collection, see models/Chunk.js). It gives the agent two things vector search cannot:
 //   - deterministic, reading-order page content (no similarity ranking), and
 //   - BM25 keyword search for exact terms (codes, ratios, names, amounts) that
 //     dense embeddings often miss.

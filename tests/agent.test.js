@@ -43,9 +43,9 @@ test('a failing tool does not abort the answer; the error goes back to the model
         { content: '', tool_calls: [{ id: 'b', name: 'search_documents', args: { query: 'interest rate' } }] },
         { content: 'The rate is 8.5% [Page 2].' },
     ]);
-    const session = createChatSession({ vectorStore, model, agentic: true, maxAgentSteps: 4 });
+    const session = createChatSession({ vectorStore, model, maxAgentSteps: 4 });
 
-    await session.chatting('What is the interest rate?');
+    await session.ask('What is the interest rate?');
 
     const firstToolResult = calls[1].find((m) => m instanceof ToolMessage);
     assert.match(String(firstToolResult.content), /search_documents failed: .*Invalid filter/);
@@ -59,8 +59,8 @@ test('an unknown tool name is reported to the model instead of crashing', async 
         { content: '', tool_calls: [{ id: 'a', name: 'nonexistent_tool', args: {} }, { id: 'b', name: 'search_documents', args: { query: 'x' } }] },
         { content: 'Answer [Page 1].' },
     ]);
-    const session = createChatSession({ vectorStore, model, agentic: true });
-    await session.chatting('Question about x');
+    const session = createChatSession({ vectorStore, model });
+    await session.ask('Question about x');
     const toolResult = JSON.parse(String(calls[1].find((m) => m instanceof ToolMessage).content));
     assert.match(toolResult.error, /Unknown tool "nonexistent_tool"/);
     assert.equal(session.chatHistory.at(-1).content, 'Answer [Page 1].');
@@ -74,8 +74,8 @@ test('a partial answer with citations is accepted without forcing more retrieval
         { content: '', tool_calls: [{ id: 'a', name: 'search_documents', args: { query: 'CRAR' } }] },
         { content: partial },
     ]);
-    const session = createChatSession({ vectorStore, model, agentic: true, maxAgentSteps: 6 });
-    await session.chatting('What was CRAR and what is the 2026 target?');
+    const session = createChatSession({ vectorStore, model, maxAgentSteps: 6 });
+    await session.ask('What was CRAR and what is the 2026 target?');
     assert.equal(calls.length, 2);
     assert.equal(session.chatHistory.at(-1).content, partial);
 });
@@ -90,8 +90,8 @@ test('a blanket refusal triggers exactly one extra retrieval round', async (t) =
         { content: '', tool_calls: [{ id: 'b', name: 'search_documents', args: { query: 'q2' } }] },
         { content: refusal },
     ]);
-    const session = createChatSession({ vectorStore, model, agentic: true, maxAgentSteps: 8 });
-    await session.chatting('Something the document lacks');
+    const session = createChatSession({ vectorStore, model, maxAgentSteps: 8 });
+    await session.ask('Something the document lacks');
     assert.equal(calls.length, 4);
     // The honest refusal is kept rather than forcing an answer from weak context.
     assert.equal(session.chatHistory.at(-1).content, refusal);
@@ -104,8 +104,8 @@ test('the finalizer asks for an honest answer, not a forced one', async (t) => {
         { content: '', tool_calls: [{ id: 'x', name: 'search_documents', args: { query: 'q1' } }] },
         { content: 'Final [Page 1].' },
     ]);
-    const session = createChatSession({ vectorStore, model, agentic: true, maxAgentSteps: 1 });
-    await session.chatting('Question');
+    const session = createChatSession({ vectorStore, model, maxAgentSteps: 1 });
+    await session.ask('Question');
     const instruction = String(calls.at(-1).at(-1).content);
     assert.doesNotMatch(instruction, /judged relevant|never a blanket/);
     assert.match(instruction, /do not cover/);
@@ -165,8 +165,8 @@ test('models that reject tool_choice "required" fall back to automatic tool choi
     };
     // Non-enumerable, like a real model's name, so LangChain does not treat it as a step.
     Object.defineProperty(model, 'model', { value: 'strict-provider-model', enumerable: false });
-    const session = createChatSession({ vectorStore, model, agentic: true, maxAgentSteps: 5 });
-    await session.chatting('What is RHFL?');
+    const session = createChatSession({ vectorStore, model, maxAgentSteps: 5 });
+    await session.ask('What is RHFL?');
     assert.equal(session.chatHistory.at(-1).content, 'RHFL is a housing finance company [Page 2].');
     assert.ok(calls.some((msgs) => msgs.some((m) => /Do not answer from memory/.test(String(m.content)))));
 });

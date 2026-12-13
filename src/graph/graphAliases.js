@@ -1,14 +1,15 @@
 // Alias / abbreviation resolution for knowledge-graph entities.
 //
 // Relationship questions are answered by following chains of relations. If
-// the same entity appears as "Repco Home Finance Limited" in one passage and
-// "RHFL" in another, the chain breaks into two disconnected nodes. This module
+// the same entity appears as "World Health Organization" in one passage and
+// "WHO" in another, the chain breaks into two disconnected nodes. This module
 // finds such aliases deterministically (definitions like "Full Name (ABBR)"
 // and acronym matching) and merges them with the aliases the extraction model
 // reports.
 
 const LEADING_NOISE = new Set(['the', 'a', 'an', 'as', 'in', 'of', 'and', 'for', 'by', 'to', 'with', 'from', 'on', 'at', 'its', 'their', 'our', 'this', 'that', 'per']);
-const ACRONYM_STOPWORDS = new Set(['of', 'and', 'the', 'for', 'in', 'on', 'de', 'to', '&', 'at', 'by']);
+const PRONOUNS = new Set(['he', 'him', 'his', 'she', 'her', 'hers', 'it', 'its', 'they', 'them', 'their', 'we', 'us', 'our', 'i', 'me', 'my', 'you', 'your']);
+const ACRONYM_STOPWORDS =new Set(['of', 'and', 'the', 'for', 'in', 'on', 'de', 'to', '&', 'at', 'by']);
 
 function words(s) {
     return String(s || '').split(/[\s/]+/).filter(Boolean);
@@ -22,15 +23,15 @@ export function nameKey(name) {
     return cleanName(name).toLowerCase();
 }
 
-/** True for short upper-case tokens such as "RHFL", "NBFC", "ICRA", "SEBI". */
+/** True for short upper-case tokens such as "WHO", "NASA", "UNESCO", "IBM". */
 export function isAcronym(name) {
     const n = cleanName(name);
     return /^[A-Z][A-Z0-9&.-]{1,9}$/.test(n) && /[A-Z].*[A-Z]/.test(n);
 }
 
 /**
- * Whether `short` is an acronym of `full`: "RHFL" ~ "Repco Home Finance
- * Limited", "RBI" ~ "Reserve Bank of India".
+ * Whether `short` is an acronym of `full`: "WHO" ~ "World Health
+ * Organization", "BoE" ~ "Bank of England".
  */
 export function acronymMatches(short, full) {
     const letters = cleanName(short).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
@@ -52,16 +53,16 @@ export function isSpecificAlias(alias) {
 
 /**
  * Find abbreviation definitions in text:
- *   "Repco Home Finance Limited (RHFL)"  -> { full, short: "RHFL" }
- *   "Reserve Bank of India ("RBI")"      -> { full, short: "RBI" }
- *   "RHFL (Repco Home Finance Limited)"  -> { full, short: "RHFL" }
+ *   "World Health Organization (WHO)"    -> { full, short: "WHO" }
+ *   "Bank of England ("BoE")"             -> { full, short: "BoE" }
+ *   "WHO (World Health Organization)"    -> { full, short: "WHO" }
  */
 export function findAbbreviationDefinitions(text) {
     const src = String(text || '');
     const found = new Map();
 
     const add = (full, short) => {
-        const f = cleanName(full).replace(/['’]s$/i, ''); // "Limited's (RHFL)"
+        const f = cleanName(full).replace(/['’]s$/i, ''); // "Organization's (WHO)"
         const s = cleanName(short);
         if (!f || !s || f.toLowerCase() === s.toLowerCase()) return;
         if (!acronymMatches(s, f)) return;
@@ -144,12 +145,33 @@ export function buildAliasResolver(mentions, { existing = [], definitions = [], 
         }
     };
 
+    // Which entity names claim each alias. An alias claimed by several
+    // different names ("the Company", "he", "Mr. Ashcombe" for both father and
+    // son) is ambiguous: merging on it would turn different entities into one
+    // node and corrupt every relationship chain through them.
+    const claims = new Map(); // alias key -> Set of claimant name keys
+    for (const e of [...existing, ...mentions]) {
+        if (!e?.name) continue;
+        for (const a of e.aliases || []) {
+            const ak = nameKey(a);
+            if (!ak || ak === nameKey(e.name) || PRONOUNS.has(ak)) continue;
+            if (!claims.has(ak)) claims.set(ak, new Set());
+            claims.get(ak).add(nameKey(e.name));
+        }
+    }
+    const unambiguous = (alias) => {
+        const claimants = [...(claims.get(nameKey(alias)) || [])];
+        if (claimants.length <= 1) return true;
+        // Name variants of one organisation may share its acronym.
+        return isAcronym(alias) && claimants.every((c) => acronymMatches(alias, c));
+    };
+
     for (const e of existing) {
         if (!e?.name) continue;
         note(e.name, e.type, 1000);
         existingByKey.set(nameKey(e.name), e);
         for (const a of e.aliases || []) {
-            if (!isSpecificAlias(a)) continue;
+            if (!isSpecificAlias(a) || !unambiguous(a)) continue;
             find(nameKey(a));
             union(a, e.name);
         }
@@ -159,9 +181,10 @@ export function buildAliasResolver(mentions, { existing = [], definitions = [], 
         if (!m?.name) continue;
         note(m.name, m.type);
         for (const a of m.aliases || []) {
-            // Generic aliases ("the Company") only group names inside this
+            const ak = nameKey(a);
+            if (!ak || PRONOUNS.has(ak) || !unambiguous(a)) continue;
+            // Generic aliases ("the regulator") only group names inside this
             // document; they are never stored.
-            if (!cleanName(a)) continue;
             note(a, m.type, 0);
             union(a, m.name);
         }

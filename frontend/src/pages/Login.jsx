@@ -3,7 +3,7 @@ import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
 export default function Login() {
-  const { login } = useAuth();
+  const { login, notice } = useAuth();
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -14,7 +14,7 @@ export default function Login() {
     e.preventDefault();
     setError('');
     setBusy(true);
-    const res = await new Promise(r => setTimeout(() => r(login(email, password)), 400));
+    const res = await login(email, password);
     setBusy(false);
     if (!res.ok) setError(res.error);
     else navigate('/dashboard');
@@ -29,6 +29,7 @@ export default function Login() {
         </div>
         <h1>Welcome back</h1>
         <p className="subtitle">Sign in to manage your PDFs and ask questions.</p>
+        {notice && !error && <div className="alert info">{notice}</div>}
         {error && <div className="alert error">{error}</div>}
         <form onSubmit={submit}>
           <div className="field">

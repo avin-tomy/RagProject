@@ -9,7 +9,7 @@
  * - A job id can only be queued once at a time (re-enqueueing is a no-op).
  *
  * The queue is in memory: on restart, the server re-enqueues unfinished work
- * from MongoDB (see recoverJobs in server.js).
+ * from MongoDB (see recoverJobs in pdfJobs.js).
  */
 export function createJobQueue({ concurrency = 2, perUserConcurrency = 1, logger = console } = {}) {
     const waiting = [];

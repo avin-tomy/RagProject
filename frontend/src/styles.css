@@ -265,3 +265,94 @@ a:hover { text-decoration: underline; }
 .md table { border-collapse: collapse; margin: 8px 0; width: 100%; }
 .md th, .md td { border: 1px solid var(--card-border); padding: 6px 8px; font-size: 13px; }
 .md th { background: #f3f4f6; }
+
+/* Shared helpers */
+.alert.info { background: #eef2ff; border: 1px solid #c7d2fe; color: #3730a3; }
+.alert.spaced { margin-top: 12px; }
+.btn-inline { width: auto; }
+.btn-small { width: auto; padding: 6px 10px; font-size: 12px; }
+.alert .btn-small { margin-top: 6px; }
+.section { margin-top: 20px; }
+.button-row { display: flex; gap: 10px; }
+
+/* Knowledge-graph option under the upload zone */
+.option-card {
+  display: flex; align-items: flex-start; gap: 10px;
+  margin-top: 14px; padding: 12px 14px;
+  border-radius: 10px; border: 1px solid var(--card-border);
+  background: #f9fafb; cursor: pointer; transition: all .15s;
+}
+.option-card.active { border-color: var(--accent); background: rgba(79,70,229,0.06); }
+.option-card.disabled { cursor: not-allowed; opacity: 0.6; }
+.option-card input { margin-top: 2px; width: 16px; height: 16px; accent-color: var(--accent); }
+.option-title { font-weight: 600; font-size: 14px; color: var(--text); }
+.option-text { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.option-text.danger { color: var(--danger); margin-top: 4px; }
+.option-text.warning { color: #b45309; margin-top: 4px; }
+
+.upload-progress { margin-top: 12px; }
+.upload-progress-label { font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+
+/* PDF list rows */
+.pdf-item { flex-direction: column; align-items: stretch; }
+.pdf-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.pdf-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.pdf-item .meta.danger { color: var(--danger); }
+.pdf-item .meta.success { color: #047857; }
+.pdf-item .meta.warning { color: #b45309; }
+.pdf-progress { margin-top: 8px; }
+.progress-label {
+  font-size: 11px; color: var(--muted); margin: 6px 0 3px;
+  display: flex; justify-content: space-between;
+}
+.pdf-item .progress-inline > div { animation: none; transition: width .2s; }
+.pdf-item .progress-inline > div.indeterminate { width: 30%; animation: indeterminate 1.4s ease-in-out infinite; }
+@media (max-width: 600px) {
+  .pdf-row { flex-direction: column; align-items: flex-start; }
+  .pdf-actions { flex-wrap: wrap; }
+}
+
+/* Document filter */
+.panel.section h2 { font-size: 22px; margin-bottom: 12px; }
+.pill-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+.pill {
+  font-size: 13px; padding: 5px 12px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--card-border); background: #f3f4f6; color: var(--text);
+}
+.pill.active { border-color: var(--accent); background: var(--accent); color: #fff; }
+.pill-note { font-size: 11px; color: var(--muted); margin-left: 4px; }
+
+/* Chat */
+.chat { display: flex; flex-direction: column; height: 100%; }
+.chat-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.panel .chat-header h2 { font-size: 22px; margin: 0; }
+.chat-messages { flex: 1; overflow-y: auto; padding-right: 6px; min-height: 260px; max-height: 70vh; }
+.chat-row { margin-bottom: 12px; display: flex; justify-content: flex-start; }
+.chat-row.mine { justify-content: flex-end; }
+.chat-bubble {
+  max-width: 82%; padding: 10px 14px; border-radius: 12px;
+  background: #f3f4f6; border: 1px solid var(--card-border); color: var(--text);
+  font-size: 14px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.chat-bubble.mine { background: var(--accent); border: none; color: #fff; white-space: pre-wrap; }
+.chat-bubble.error { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
+.chat-thinking { color: var(--muted); font-size: 13px; margin-bottom: 12px; }
+.chat-form { display: flex; gap: 10px; margin-top: 12px; }
+.chat-form input {
+  flex: 1; min-width: 0; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid var(--card-border); background: #fff; color: var(--text);
+  font-size: 15px; outline: none;
+}
+.chat-form input:focus { border-color: var(--accent); }
+
+/* Log-out confirmation */
+.modal-backdrop {
+  position: fixed; inset: 0; background: rgba(0,0,0,0.4);
+  display: flex; align-items: center; justify-content: center; z-index: 1000; padding: 16px;
+}
+.card.modal { max-width: 360px; }
+.card.modal h1 { font-size: 20px; }
+
+@media (max-width: 600px) {
+  .dash { padding: 16px; }
+}

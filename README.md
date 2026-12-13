@@ -1,13 +1,12 @@
 # Node PDF RAG
 
-A full-stack RAG (Retrieval-Augmented Generation) web application that lets users upload PDFs (bank circulars, SOPs, manuals), index them into Pinecone, and ask questions with cited answers. Includes agentic multi-step retrieval, knowledge graph (Neo4j), multi-document filtering, and a React frontend.
+A full-stack RAG (Retrieval-Augmented Generation) web application: users upload PDFs and ask questions, including complex questions about how people, organisations and events are related, and get answers with page citations. An agent combines hybrid search (Pinecone vectors + BM25), page and table reading, a calculator and a Neo4j knowledge graph. Multi-user, with a React frontend.
 
 ```
-PDF -> pdfLoader -> content-aware chunks -> OpenRouter embeddings -> Pinecone
-                                                                          |
-question -> embedding -> Pinecone top-K (filtered by doc) -> score filter -> LLM -> cited answer
-                                                                          |
-                                                                    Neo4j graph (entities/relations)
+upload -> job queue -> pdfLoader -> chunks -> OpenRouter embeddings -> Pinecone (namespace per user)
+                                       \-> MongoDB (chunk text)  \-> optional: LLM extraction -> Neo4j graph
+
+question -> agent (tool calls: search, pages, tables, calculator, graph) -> cited answer
 ```
 
 ## Requirements
@@ -43,7 +42,7 @@ cp .env.example .env
 | `NEO4J_URI` | yes | – | Neo4j (Aura) connection URI: the knowledge graph for relationship questions |
 | `NEO4J_USERNAME` | yes | – | Neo4j username |
 | `NEO4J_PASSWORD` | yes | – | Neo4j password |
-| `AGENTIC_RAG` | no | `true` | Multi-step agentic retrieval; set `false` for single-shot retrieval |
+| `AGENTIC_MAX_STEPS` | no | 8 | Tool-calling rounds the agent may take per question |
 | `SCORE_THRESHOLD` | no | 0.1 | Min cosine similarity for a chunk |
 | `TOP_K` | no | 6 | Default chunks retrieved per search |
 | `MAX_PDFS_PER_USER` | no | 50 | PDFs a user may keep |
@@ -53,7 +52,10 @@ cp .env.example .env
 | `GRAPH_CONCURRENCY` | no | 8 | Entity-extraction LLM calls in flight across all graph builds |
 | `GRAPH_MAX_NODES` / `GRAPH_MAX_RELATIONSHIPS` | no | 180000 / 360000 | Stop building new graphs before Neo4j is full |
 | `CHUNK_CACHE_MAX_USERS` / `CHUNK_CACHE_MAX_MB` / `CHUNK_CACHE_TTL_MINUTES` | no | 50 / 200 / 15 | In-memory chunk + keyword-index cache |
+| `QUESTIONS_PER_MINUTE` / `QUESTIONS_PER_DAY` | no | 6 / 100 | Questions per user (each question costs several model calls) |
+| `AUTH_ATTEMPTS_PER_15_MIN` / `SIGNUPS_PER_IP_PER_DAY` | no | 20 / 5 | Login/signup attempts and new accounts per IP address |
 | `FAILED_UPLOAD_RETENTION_DAYS` | no | 7 | How long failed uploads keep their file for "Retry" |
+| `LOG_LEVEL` | no | `info` | `debug` also logs every search and tool call (contains users' questions) |
 | `PINECONE_CLOUD` | no | `aws` | Serverless cloud for new index |
 | `PINECONE_REGION` | no | `us-east-1` | Serverless region for new index |
 | `CORS_ORIGINS` | no | (all) | Comma-separated allowed origins |
@@ -75,7 +77,7 @@ Open http://localhost:5173 → sign up → upload a PDF → ask questions.
 ## Running tests
 
 ```bash
-npm test            # syntax checks + behavioral tests (no API keys needed)
+npm test            # syntax checks + unit and HTTP route tests (no API keys or databases needed)
 npm run test:syntax # syntax checks only
 ```
 
@@ -89,17 +91,17 @@ npm run test:syntax # syntax checks only
 - Embedding and upserting are separate phases (failed upserts don't re-embed).
 - One shared Pinecone index (`PINECONE_INDEX_NAME`, default `rag-shared`) with a **namespace per user**; vector ids are `<documentId>-<chunk>`, so a document's vectors are listed and deleted by id prefix.
 - Stale vectors for the same document are removed before re-indexing. The shared index is never deleted or recreated automatically.
-- Index stats are polled to verify the expected vector count.
 - Failed batches are retried with exponential backoff + jitter; `Retry-After` headers honored.
 - If a graph is requested and Neo4j is configured, entities and relations are extracted via LLM and stored in Neo4j as a separate queued job after the PDF is searchable. Extraction calls are limited server-wide (`GRAPH_CONCURRENCY`); failed batches are reported as a warning ("Build Graph" retries). New graphs are refused when Neo4j nears `GRAPH_MAX_NODES` / `GRAPH_MAX_RELATIONSHIPS`.
 - The original PDF is deleted from disk after successful indexing; failed uploads keep it for "Retry" (`FAILED_UPLOAD_RETENTION_DAYS`).
 
 ## Relationship questions
 
-The app is tuned for questions about how things are connected (ownership and control chains, who links X and Y, dependencies, indirect effects):
+The app is tuned for questions about how things are connected (family trees, ownership and control chains, who links X and Y, dependencies, indirect effects):
 
 - **Knowledge graph per upload**: tick "Build knowledge graph" when uploading (unticked by default), or click "Build Graph" on an indexed PDF later. Relationship tools need a graph for the PDF; without one the agent falls back to searching each pair of entities. The PDF is searchable immediately; the graph is built in the background.
-- **Alias resolution**: abbreviations defined in the document ("Repco Home Finance Limited (RHFL)"), aliases reported by the extraction model, and acronym matching merge "RHFL" and "Repco Home Finance Limited" into one node, so chains do not break. Names already in the graph from other documents are reused, which links documents together.
+- **Alias resolution**: abbreviations defined in the document ("World Health Organization (WHO)"), aliases reported by the extraction model, and acronym matching merge "WHO" and "World Health Organization" into one node, so chains do not break. An alias claimed by several different entities ("the Company", "Mr. Smith" for father and son) is ambiguous and never merges them. Names already in the graph from other documents are reused, which links documents together.
+- **Dense passages** (family tables, lists of connections) whose extraction reply is malformed are retried one passage at a time, then in halves, so they are not missing from the graph.
 - **Provenance on every relation**: evidence quotes, source chunks and page numbers, so each hop of an answer can be cited.
 - **Entity linking** from the question via a Neo4j full-text index over names and aliases (exact, alias and fuzzy matches).
 - **Agent playbook** for relationship questions: explore all entities at once, confirm each hop in its source passage, search for missing links, and answer hop by hop, separating stated links from inferred ones.
@@ -107,8 +109,6 @@ The app is tuned for questions about how things are connected (ownership and con
 - **Graph status everywhere**: each PDF shows "Knowledge graph ready", queued (with position), being built, or a warning; the agent is told which documents have a graph and uses search for the others.
 - **Resilient to Neo4j outages**: the server connects lazily and reconnects automatically; graph builds wait and retry (1, 2, 5, 10, then every 15 minutes for about 12 hours) instead of being skipped; a keep-alive query every 6 hours keeps the connection healthy and counts as activity for idle-pausing hosted instances. The checkbox is disabled when Neo4j is not configured, and the UI says when it is unreachable.
 - **Cross-document chains**: the same entity in several PDFs is one graph node, so a chain can run through several documents, with each hop cited to its document and page.
-
-Rebuild graphs of PDFs indexed before this version ("Build Graph") to get aliases and page citations on relations.
 
 ## Multiple PDFs and users
 
@@ -119,30 +119,18 @@ Rebuild graphs of PDFs indexed before this version ("Build Graph") to get aliase
 - Duplicate file names get distinct display names (`report (2).pdf`), so every document can be targeted by name.
 - Each user's chunk text and keyword index are cached in memory between questions (LRU, `CHUNK_CACHE_*`), instead of reloading everything from MongoDB per question.
 
-### Migrating from per-user Pinecone indexes
-
-Older versions created one Pinecone index per user. Copy them into the shared index (vectors and metadata are copied as-is; nothing is re-embedded):
-
-```bash
-npm run migrate:pinecone -- --dry-run     # show what would be copied
-npm run migrate:pinecone                  # copy and verify
-npm run migrate:pinecone -- --delete-old  # copy, verify, then delete the legacy indexes
-```
-
-Chunk arrays stored inside old `Pdf` documents are moved to the `chunks` collection automatically when the server starts.
-
 ## How querying works
 
 - The backend checks that the shared Pinecone index exists and is compatible (cached for a few minutes) and queries only the user's namespace.
-- **Agentic mode** (default): the LLM decomposes the question, runs several hybrid searches (dense vectors + BM25 keyword search fused with reciprocal rank fusion), and can read whole pages, extract tables, calculate, and query the knowledge graph. Tool errors are reported back to the model instead of failing the request.
-- **Classic mode** (`AGENTIC_RAG=false`): rewrite follow-up → embed query → Pinecone top-K → score filter → generate answer.
-- **Document filtering**: select specific PDFs in the UI to restrict search; the agent only sees the selected documents. In classic mode, naming exactly one document in a non-comparative question narrows the search to it.
+- **Agent**: the LLM decomposes the question, runs several hybrid searches (dense vectors + BM25 keyword search fused with reciprocal rank fusion), and can read whole pages, extract tables, calculate, and query the knowledge graph (up to `AGENTIC_MAX_STEPS` rounds). The first step must call a tool (models that reject forced tool calls fall back to automatic tool choice). Tool errors are reported back to the model instead of failing the request.
+- **Document filtering**: select specific PDFs in the UI to restrict search; the agent only sees the selected documents, and ids that are not the user's own are ignored.
 - **Simple page questions** ("summarize page 5") with a single document in scope pre-fetch that page in reading order; multi-part questions go through full retrieval.
 - Retrieved chunks below `SCORE_THRESHOLD` are discarded; if no evidence is found, a fallback answer is returned. The model is told to say which parts the documents do not cover rather than guess.
-- The model sees the last 10 conversation messages; the UI keeps the full conversation.
+- The model sees the most recent conversation turns; the UI keeps the full conversation.
+- Usage limits: `QUESTIONS_PER_MINUTE` and `QUESTIONS_PER_DAY` per user (HTTP 429 with a clear message).
 - Greetings/compliments are answered by the LLM directly (no DB search).
 
-## LLM tools (agentic mode)
+## Agent tools
 
 | Tool | Purpose |
 |---|---|
@@ -165,7 +153,7 @@ npm run dev      # http://localhost:5173
 npm run build    # production build
 ```
 
-Features: login/signup, multi-file PDF upload (drag-and-drop, up to 10 at a time, 25 MB each), queue position, retry for failed uploads, per-PDF indexing progress (Vector DB + Graph DB bars), document filter pills, chat with markdown rendering + citations, "Build Graph" on-demand, remove (cleans vectors, chunks and graph), clear chat.
+Features: login/signup (expired sessions return to the login page), multi-file PDF upload (drag-and-drop, up to 10 at a time, 25 MB each), queue position, retry for failed uploads, per-PDF indexing progress (Vector DB + Graph DB bars), document filter pills, chat with markdown rendering + citations, "Build Graph" on-demand, remove (cleans vectors, chunks and graph), clear chat.
 
 ## Deployment (Railway)
 
@@ -195,24 +183,22 @@ src/                     Backend (Node.js, Express, ES modules)
     tools.js             Agent tools: hybrid search, pages, tables, calculator, graph tools
     chunkStore.js        Reading-order pages and BM25 keyword search
     chunkCache.js        Per-user LRU cache of chunk stores
-    vectorIndex.js       Namespace helpers: list, fetch and delete a document's vectors
+    vectorIndex.js       Namespace helpers: list and delete a document's vectors
   graph/                 Knowledge graph (Neo4j)
-    graph.js             Connection management, schema, read-only queries, entity linking
+    graph.js             Connection management, schema, writes, read-only queries, entity linking
+    queries.js           Fixed, tenant-scoped Cypher used by the agent's graph tools
     graphBuilder.js      Graph construction: extraction, canonicalization, provenance
     graphAliases.js      Abbreviation and alias resolution
     entityExtractor.js   LLM extraction calls (server-wide concurrency limit)
   jobs/                  Background work
     jobQueue.js          Queue with global and per-user concurrency
     pdfJobs.js           Indexing and graph jobs, retries, restart recovery
-  models/                Mongoose models: User, Pdf, Chunk
-  middleware/            Auth middleware
-  utils/                 Small helpers: retry, limiter, display names, document matching
-scripts/                 Command-line tools
-  index-pdf.js           npm run index -- <file.pdf> [--dry-run]
-  reset.js               npm run reset -- [--yes]
-  migratePinecone.js     npm run migrate:pinecone -- [--dry-run] [--delete-old]
+  models/                Mongoose models: User, Pdf, Chunk (+ a startup field-rename migration)
+  middleware/            Auth (JWT) and rate limiting
+  utils/                 Small helpers: retry, limiter, logger, display names, page questions
+scripts/
   check-syntax.js        npm run test:syntax
-tests/                   node:test behavioral tests (npm test)
+tests/                   node:test unit and HTTP route tests (npm test)
 frontend/                React (Vite) single-page app, see frontend/README.md
 uploads/                 Uploaded PDFs awaiting indexing (git-ignored)
 .env.example             Environment variable template

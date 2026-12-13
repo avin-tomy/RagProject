@@ -1,17 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import path from 'node:path';
 import {
     buildChunks,
     partitionIntoBatches,
     embedBatches,
     upsertBatches,
-    verifyIndexedCount,
     ensurePineconeIndex,
-    parseIndexArgs,
-    resolvePdfPath,
-    chunkStats,
-    clearIndexVectors,
     INDEX_BATCH_SIZE,
 } from '../src/ingestion/indexing.js';
 import { EMBEDDING_DIMENSION, INDEX_METRIC } from '../src/config.js';
@@ -97,54 +91,6 @@ test('partitionIntoBatches splits documents and ids consistently', () => {
 test('partitionIntoBatches validates its arguments', () => {
     assert.throws(() => partitionIntoBatches([], [], 0), /batchSize must be a positive integer/);
     assert.throws(() => partitionIntoBatches(makeDocs(2), ['id-0'], 1), /same length/);
-});
-
-test('parseIndexArgs handles the default, dry-run, and help modes', () => {
-    assert.deepEqual(parseIndexArgs([]), { pdfPath: null, dryRun: false, help: false });
-    assert.deepEqual(parseIndexArgs(['Node.pdf', '--dry-run']), {
-        pdfPath: 'Node.pdf',
-        dryRun: true,
-        help: false,
-    });
-    assert.deepEqual(parseIndexArgs(['--help']), { pdfPath: null, dryRun: false, help: true });
-});
-
-test('parseIndexArgs rejects unknown options and multiple paths', () => {
-    assert.throws(() => parseIndexArgs(['--nope']), /Unknown option "--nope"/);
-    assert.throws(() => parseIndexArgs(['a.pdf', 'b.pdf']), /Only one PDF path/);
-});
-
-test('resolvePdfPath requires a path and resolves it', () => {
-    assert.throws(() => resolvePdfPath(), /A PDF path is required/);
-    assert.equal(resolvePdfPath('docs/other.pdf'), path.resolve('docs/other.pdf'));
-});
-
-test('chunkStats summarizes chunk lengths and page spans', () => {
-    const docs = [
-        { pageContent: 'a'.repeat(10), metadata: { page: 1 } },
-        { pageContent: 'b'.repeat(20), metadata: { page: 2, pageEnd: 3 } },
-        { pageContent: 'c'.repeat(1601), metadata: { page: 4 } },
-    ];
-
-    assert.deepEqual(chunkStats(docs), {
-        count: 3,
-        min: 10,
-        max: 1601,
-        avg: 544,
-        overSize: 1,
-        spanningPages: 1,
-    });
-});
-
-test('chunkStats handles an empty document list', () => {
-    assert.deepEqual(chunkStats([]), {
-        count: 0,
-        min: 0,
-        max: 0,
-        avg: 0,
-        overSize: 0,
-        spanningPages: 0,
-    });
 });
 
 test('embedBatches embeds every batch and reports success', async (t) => {
@@ -307,111 +253,6 @@ test('upsertBatches reports a failed batch and keeps the rest', async (t) => {
     assert.equal(result.failures.length, 1);
 });
 
-test('verifyIndexedCount waits for eventual consistency', async (t) => {
-    silenceConsole(t);
-    let calls = 0;
-    const pineconeIndex = {
-        async describeIndexStats() {
-            calls++;
-            return { totalRecordCount: calls === 1 ? 0 : 3 };
-        },
-    };
-
-    const result = await verifyIndexedCount(pineconeIndex, 3, { attempts: 5, delayMs: 1 });
-
-    assert.equal(calls, 2);
-    assert.equal(result.ok, true);
-    assert.equal(result.count, 3);
-    assert.equal(result.attempts, 2);
-});
-
-test('verifyIndexedCount fails when the count never matches', async (t) => {
-    silenceConsole(t);
-    const pineconeIndex = {
-        async describeIndexStats() {
-            return { totalRecordCount: 2 };
-        },
-    };
-
-    const result = await verifyIndexedCount(pineconeIndex, 3, { attempts: 3, delayMs: 1 });
-
-    assert.equal(result.ok, false);
-    assert.equal(result.count, 2);
-    assert.match(result.message, /Index contains 2 vectors, expected 3/);
-});
-
-test('verifyIndexedCount reports stats errors', async (t) => {
-    silenceConsole(t);
-    const pineconeIndex = {
-        async describeIndexStats() {
-            throw new Error('Service Unavailable');
-        },
-    };
-
-    const result = await verifyIndexedCount(pineconeIndex, 3, { attempts: 2, delayMs: 1 });
-
-    assert.equal(result.ok, false);
-    assert.match(result.message, /Service Unavailable/);
-});
-
-test('clearIndexVectors skips deletion when the index is already empty', async (t) => {
-    silenceConsole(t);
-    let deleteCalls = 0;
-    const pineconeIndex = {
-        async deleteAll() {
-            deleteCalls++;
-            throw notFoundError();
-        },
-    };
-
-    const result = await clearIndexVectors(pineconeIndex, 0);
-
-    assert.deepEqual(result, { ok: true, cleared: false, reason: 'already-empty' });
-    assert.equal(deleteCalls, 0);
-});
-
-test('clearIndexVectors deletes existing vectors', async (t) => {
-    silenceConsole(t);
-    let deleteCalls = 0;
-    const pineconeIndex = {
-        async deleteAll() {
-            deleteCalls++;
-        },
-    };
-
-    const result = await clearIndexVectors(pineconeIndex, 5);
-
-    assert.deepEqual(result, { ok: true, cleared: true });
-    assert.equal(deleteCalls, 1);
-});
-
-test('clearIndexVectors treats a missing namespace as empty', async (t) => {
-    silenceConsole(t);
-    const pineconeIndex = {
-        async deleteAll() {
-            throw notFoundError();
-        },
-    };
-
-    const result = await clearIndexVectors(pineconeIndex, null);
-
-    assert.deepEqual(result, { ok: true, cleared: false, reason: 'missing-namespace' });
-});
-
-test('clearIndexVectors reports non-404 deletion failures', async (t) => {
-    silenceConsole(t);
-    const pineconeIndex = {
-        async deleteAll() {
-            throw Object.assign(new Error('Forbidden'), { status: 403 });
-        },
-    };
-
-    const result = await clearIndexVectors(pineconeIndex, 5);
-
-    assert.equal(result.ok, false);
-    assert.match(result.message, /Forbidden/);
-});
-
 test('ensurePineconeIndex creates a compatible index when missing', async (t) => {
     silenceConsole(t);
     await withEnv({ PINECONE_CLOUD: '', PINECONE_REGION: '' }, async () => {
@@ -457,7 +298,7 @@ test('ensurePineconeIndex reuses an existing compatible index', async (t) => {
     assert.equal(createCalls, 0);
 });
 
-test('ensurePineconeIndex never deletes an incompatible shared index by default', async (t) => {
+test('ensurePineconeIndex never deletes an incompatible shared index', async (t) => {
     silenceConsole(t);
     let deleteCalls = 0;
     const pinecone = {
@@ -467,35 +308,6 @@ test('ensurePineconeIndex never deletes an incompatible shared index by default'
     };
     await assert.rejects(() => ensurePineconeIndex(pinecone, 'rag-shared'), /dimension 768/);
     assert.equal(deleteCalls, 0);
-});
-
-test('ensurePineconeIndex recreates an incompatible existing index when allowed (CLI)', async (t) => {
-    silenceConsole(t);
-    await withEnv({ PINECONE_CLOUD: '', PINECONE_REGION: '' }, async () => {
-        let describeCalls = 0;
-        let createArgs = null;
-        let deleteCalls = 0;
-        let deleted = false;
-        let created = false;
-        const pinecone = {
-            async describeIndex() {
-                if (deleted && !created) {
-                    throw Object.assign(new Error('404 Not Found'), { name: 'PineconeNotFoundError' });
-                }
-                describeCalls++;
-                if (describeCalls === 1) return { dimension: 768, metric: INDEX_METRIC };
-                return { dimension: EMBEDDING_DIMENSION, metric: INDEX_METRIC };
-            },
-            async deleteIndex() { deleteCalls++; deleted = true; },
-            async createIndex(args) { createArgs = args; created = true; },
-        };
-
-        const result = await ensurePineconeIndex(pinecone, 'node-pdf-rag', { recreateIfIncompatible: true });
-
-        assert.equal(result.dimension, EMBEDDING_DIMENSION);
-        assert.equal(deleteCalls, 1);
-        assert.equal(createArgs.name, 'node-pdf-rag');
-    });
 });
 
 test('ensurePineconeIndex propagates non-404 lookup errors', async (t) => {
@@ -530,15 +342,3 @@ test('embedBatches and upsertBatches reject unsafe retry options', async (t) => 
     );
 });
 
-test('verifyIndexedCount validates its polling options', async (t) => {
-    silenceConsole(t);
-
-    await assert.rejects(
-        () => verifyIndexedCount({}, 0, { attempts: 0 }),
-        /attempts must be a positive integer/
-    );
-    await assert.rejects(
-        () => verifyIndexedCount({}, 0, { delayMs: -1 }),
-        /delayMs must be a non-negative number/
-    );
-});

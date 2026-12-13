@@ -56,6 +56,23 @@ test('alias resolver merges abbreviations, model aliases and acronyms into one e
     assert.equal(resolve('Repco Bank').name, 'Repco Bank');
 });
 
+test('an alias claimed by different entities never merges them', () => {
+    const resolve = buildAliasResolver([
+        { name: 'Edward Ashcombe', type: 'Person', aliases: ['Mr. Ashcombe', 'he'] },
+        { name: 'Henry Ashcombe', type: 'Person', aliases: ['Mr. Ashcombe', 'he'] },
+        { name: 'Acme Holdings', type: 'Organization', aliases: ['the Company'] },
+        { name: 'Beta Logistics', type: 'Organization', aliases: ['the Company'] },
+        // Name variants of one organisation may still share their acronym.
+        { name: 'Repco Home Finance Limited', type: 'Organization', aliases: ['RHFL'] },
+        { name: 'Repco Home Finance Ltd', type: 'Organization', aliases: ['RHFL'] },
+    ], { canonicalType });
+    assert.equal(resolve('Edward Ashcombe').name, 'Edward Ashcombe');
+    assert.equal(resolve('Henry Ashcombe').name, 'Henry Ashcombe');
+    assert.equal(resolve('Acme Holdings').name, 'Acme Holdings');
+    assert.equal(resolve('Beta Logistics').name, 'Beta Logistics');
+    assert.equal(resolve('Repco Home Finance Ltd').name, resolve('Repco Home Finance Limited').name);
+});
+
 test('existing graph entities win, so documents link to the same node', () => {
     const resolve = buildAliasResolver(
         [{ name: 'RHFL', type: 'Company' }],
@@ -178,4 +195,14 @@ test('explore_relationship reports when nothing in the graph matches', async (t)
     assert.deepEqual(out.unmatched, ['Nobody']);
     assert.equal(toolFoundContext('explore_relationship', out), false);
     assert.match(out.note, /No graph connections found/);
+});
+
+test('splitPassage cuts dense passages at the line break nearest the middle', async () => {
+    const { splitPassage } = await import('../src/graph/graphBuilder.js');
+    const rows = Array.from({ length: 10 }, (_, i) => `Person ${i} | 19${50 + i} | Parent ${i} | Spouse ${i} | Child ${i}`);
+    const [a, b] = splitPassage(rows.join('\n'));
+    assert.equal(a.split('\n').length, 5);
+    assert.equal(b.split('\n').length, 5);
+    assert.equal(`${a}\n${b}`, rows.join('\n'));
+    assert.deepEqual(splitPassage('short text'), ['short text']);
 });

@@ -4,8 +4,7 @@ import { createJobQueue } from '../src/jobs/jobQueue.js';
 import { createLimiter } from '../src/utils/limiter.js';
 import { createChunkCache } from '../src/retrieval/chunkCache.js';
 import { assignDisplayNames } from '../src/utils/displayNames.js';
-import { listDocumentVectorIds, deleteDocumentVectors, fetchDocumentChunks } from '../src/retrieval/vectorIndex.js';
-import { migrateToSharedIndex, parseMigrateArgs } from '../scripts/migratePinecone.js';
+import { listDocumentVectorIds, deleteDocumentVectors } from '../src/retrieval/vectorIndex.js';
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -126,7 +125,7 @@ test('duplicate file names get distinct display names in upload order', () => {
 // ------------------------------------------------------------ vector helpers
 
 function fakeNamespace(ids) {
-    const store = new Map(ids.map((id) => [id, { id, values: [1, 2], metadata: { text: `t-${id}`, page: Number(id.split('-').pop()) + 1 } }]));
+    const store = new Map(ids.map((id) => [id, { id }]));
     const deleted = [];
     return {
         store, deleted,
@@ -136,7 +135,6 @@ function fakeNamespace(ids) {
             const page = all.slice(start, start + limit);
             return { vectors: page.map((id) => ({ id })), pagination: start + limit < all.length ? { next: String(start + limit) } : undefined };
         },
-        async fetch(batch) { return { records: Object.fromEntries(batch.map((id) => [id, store.get(id)])) }; },
         async deleteMany(batch) { deleted.push(...batch); batch.forEach((id) => store.delete(id)); },
     };
 }
@@ -152,54 +150,6 @@ test('vector helpers only touch one document, in chunk order, across pages', asy
     assert.equal(listed[2], 'doc1-2');
     assert.equal(listed[10], 'doc1-10');
 
-    const chunks = await fetchDocumentChunks(ns, 'doc1');
-    assert.equal(chunks[11].text, 't-doc1-11');
-
     assert.equal(await deleteDocumentVectors(ns, 'doc1'), 150);
     assert.deepEqual([...ns.store.keys()], ['doc10-0', 'doc10-1']);
-});
-
-// --------------------------------------------------------------- migration
-
-test('migration copies legacy indexes into namespaces and deletes only verified ones', async (t) => {
-    const legacy = { 'rag-aaaaaaaaaaaa': fakeNamespace(['p1-0', 'p1-1']), 'rag-bbbbbbbbbbbb': fakeNamespace(['p2-0']) };
-    const shared = new Map();
-    const deletedIndexes = [];
-    const pinecone = {
-        async listIndexes() { return { indexes: [{ name: 'rag-shared' }, { name: 'other-index' }, ...Object.keys(legacy).map((name) => ({ name }))] }; },
-        async describeIndex() { return { dimension: (await import('../src/config.js')).EMBEDDING_DIMENSION, metric: 'cosine' }; },
-        async createIndex() {},
-        async deleteIndex(name) { deletedIndexes.push(name); },
-        Index(name) {
-            if (legacy[name]) return legacy[name];
-            return {
-                namespace: (ns) => ({ async upsert(records) { for (const r of records) shared.set(`${ns}/${r.id}`, r); } }),
-                async describeIndexStats() {
-                    const namespaces = {};
-                    for (const key of shared.keys()) {
-                        const ns = key.split('/')[0];
-                        namespaces[ns] = { recordCount: (namespaces[ns]?.recordCount || 0) + 1 };
-                    }
-                    return { namespaces };
-                },
-            };
-        },
-    };
-    const original = process.env.PINECONE_INDEX_NAME;
-    process.env.PINECONE_INDEX_NAME = 'rag-shared';
-    t.after(() => { if (original === undefined) delete process.env.PINECONE_INDEX_NAME; else process.env.PINECONE_INDEX_NAME = original; });
-
-    const dry = await migrateToSharedIndex({ pinecone, dryRun: true, log: () => {} });
-    assert.equal(dry.length, 2);
-    assert.equal(shared.size, 0);
-
-    const results = await migrateToSharedIndex({ pinecone, deleteOld: true, log: () => {} });
-    assert.deepEqual(results.map((r) => [r.index, r.copied, r.verified, r.deleted]), [
-        ['rag-aaaaaaaaaaaa', 2, true, true],
-        ['rag-bbbbbbbbbbbb', 1, true, true],
-    ]);
-    assert.ok(shared.has('rag-aaaaaaaaaaaa/p1-1'));
-    assert.deepEqual(shared.get('rag-bbbbbbbbbbbb/p2-0').metadata, { text: 't-p2-0', page: 1 });
-    assert.deepEqual(deletedIndexes, ['rag-aaaaaaaaaaaa', 'rag-bbbbbbbbbbbb']);
-    assert.deepEqual(parseMigrateArgs(['--dry-run']), { dryRun: true, deleteOld: false, help: false });
 });

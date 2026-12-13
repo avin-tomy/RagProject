@@ -10,7 +10,7 @@ import {
     findTableLines,
 } from '../src/retrieval/tools.js';
 import { createChunkStore, reciprocalRankFusion, tokenize } from '../src/retrieval/chunkStore.js';
-import { matchDocument, isSimplePageQuestion, parsePageNumber } from '../src/utils/documentMatcher.js';
+import { isSimplePageQuestion, parsePageNumber } from '../src/utils/pageQuestion.js';
 import { canonicalType, canonicalRelation, buildEntityCanonicalizer } from '../src/graph/graphBuilder.js';
 
 function silenceConsole(t) {
@@ -165,18 +165,6 @@ test('reciprocalRankFusion merges and de-duplicates by id', () => {
 });
 
 // ---------------------------------------------------------- question routing
-
-test('matchDocument never narrows comparative questions to one document', () => {
-    const docs = [
-        { name: 'Python Notes.pdf', documentId: 'p' },
-        { name: 'Java Notes.pdf', documentId: 'j' },
-    ];
-    assert.equal(matchDocument('Compare exception handling in Python notes and Java notes', docs).matched, null);
-    assert.equal(matchDocument('What does the Java notes say about generics?', docs).matched.documentId, 'j');
-    // "in" inside "explain" must not be treated as a document reference.
-    assert.equal(matchDocument('Explain the testing approach', docs).matched, null);
-    assert.equal(matchDocument('What is the policy?', docs).suggestion, null);
-});
 
 test('isSimplePageQuestion only accepts single-page, single-part questions', () => {
     assert.equal(isSimplePageQuestion('Summarize page 4'), true);

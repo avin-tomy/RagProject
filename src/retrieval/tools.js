@@ -7,6 +7,8 @@ import { formatScoreRange } from '../utils/scoreRange.js';
 import { normalizeName } from '../utils/normalize.js';
 import { withRetry } from '../utils/retry.js';
 import { reciprocalRankFusion } from './chunkStore.js';
+import { GRAPH_OPERATIONS, RELATED_RELATIONS, ENTITY_PASSAGES } from '../graph/queries.js';
+import { logger } from '../utils/logger.js';
 
 // ---------------------------------------------------------------------------
 // Document scoping
@@ -158,8 +160,8 @@ export function createSearchTool(vectorStore, {
             if (scope.error) {
                 return JSON.stringify({ query: q, error: scope.error, context: '', pages: [], count: 0 });
             }
-            if (scope.label) console.log(`Searching in document: "${scope.label}"`);
-            console.log(`Searching the index for: "${q}" (top ${k})...` + (scope.filter ? ` [filter: ${JSON.stringify(scope.filter)}]` : ''));
+            if (scope.label) logger.debug(`Searching in document: "${scope.label}"`);
+            logger.debug(`Searching the index for: "${q}" (top ${k})...` + (scope.filter ? ` [filter: ${JSON.stringify(scope.filter)}]` : ''));
 
             const results = await searchVectors(vectorStore, q, k, scope.filter);
             const denseHits = results
@@ -173,7 +175,7 @@ export function createSearchTool(vectorStore, {
                 try {
                     keywordHits = await chunkStore.keywordSearch({ query: q, k, documentIds: scope.documentIds });
                 } catch (err) {
-                    console.warn('Keyword search failed:', err.message);
+                    logger.warn('Keyword search failed:', err.message);
                 }
             }
             const hits = keywordHits.length
@@ -183,7 +185,7 @@ export function createSearchTool(vectorStore, {
             const pages = [...new Set(hits.map((h) => pageRange({ metadata: h })).filter(Boolean))];
             const scoreRange = formatScoreRange(results.map(([, score]) => score));
 
-            console.log(
+            logger.debug(
                 `  Retrieved ${results.length} chunks; kept ${denseHits.length} above the ` +
                 `${scoreThreshold} threshold` +
                 (keywordHits.length ? `, ${keywordHits.length} keyword matches` : '') +
@@ -248,7 +250,7 @@ export function createPageContentTool(vectorStore, { documentFilter = null, docu
             if (scope.error) {
                 return JSON.stringify({ page, error: scope.error, content: '', chunks: 0 });
             }
-            console.log(`Fetching content for page ${page}${scope.label ? ` of "${scope.label}"` : ''}...`);
+            logger.debug(`Fetching content for page ${page}${scope.label ? ` of "${scope.label}"` : ''}...`);
 
             const hits = await loadPageHits({
                 page, scope, vectorStore, chunkStore, documents, limit: topK ?? 50,
@@ -295,7 +297,7 @@ export function createExtractTablesTool(vectorStore, { documentFilter = null, do
             if (scope.error) {
                 return JSON.stringify({ page, error: scope.error, content: '', hasTables: false });
             }
-            console.log(`Extracting tables from page ${page}...`);
+            logger.debug(`Extracting tables from page ${page}...`);
             const hits = await loadPageHits({ page, scope, vectorStore, chunkStore, documents });
             if (hits.length === 0) {
                 return JSON.stringify({ page, content: '', tableLines: [], hasTables: false, message: 'No content found for this page.' });
@@ -316,7 +318,7 @@ export function createExtractTablesTool(vectorStore, { documentFilter = null, do
         {
             name: 'extract_tables',
             description:
-                'Get the tabular data (fee schedules, rate cards, financial indicators, rating histories, thresholds) ' +
+                'Get the tabular data (schedules, rates, figures, timelines, lists of people or items) ' +
                 'on a specific page, with columns separated by " | ". ' +
                 'Use this when the user asks about tables, slabs, or structured data.',
             schema: z.object({
@@ -328,75 +330,12 @@ export function createExtractTablesTool(vectorStore, { documentFilter = null, do
 }
 
 // ---------------------------------------------------------------------------
-// Knowledge-graph tools
-//
-// The model never writes Cypher. Every query below is fixed, parameterized,
-// scoped to the user's indexName and to the allowed documents, and runs in a
-// READ transaction with a timeout. Free-form Cypher could read other users'
-// data (no tenant isolation in a shared Neo4j database) and small models
-// frequently generated invalid queries.
+// Knowledge-graph tools (queries live in ../graph/queries.js)
 //
 // Entity names in questions are linked to graph nodes by exact name/alias and
-// fuzzy full-text search (graph.linkEntities), so "RHFL", "Repco Home
-// Finance" and "Repco Home Finance Limited" reach the same node.
+// fuzzy full-text search (graph.linkEntities), so an abbreviation, a short
+// name and the full name reach the same node.
 // ---------------------------------------------------------------------------
-
-const TRIPLE = `{from: startNode(r).name, relation: r.type, to: endNode(r).name, evidence: r.evidence, pages: r.pages, chunkIds: r.chunkIds, documentId: r.documentId}`;
-
-const REL_FILTER = `($docIds IS NULL OR r.documentId IN $docIds) AND ($relationType IS NULL OR r.type = $relationType)`;
-
-const GRAPH_OPERATIONS = {
-    entity_types: `
-        MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e:Entity {indexName:$indexName})
-        WHERE $docIds IS NULL OR c.documentId IN $docIds
-        RETURN e.type AS type, count(DISTINCT e) AS entities
-        ORDER BY entities DESC LIMIT $limit`,
-    relation_types: `
-        MATCH (:Entity {indexName:$indexName})-[r:RELATES_TO]->(:Entity {indexName:$indexName})
-        WHERE $docIds IS NULL OR r.documentId IN $docIds
-        RETURN r.type AS relation, count(*) AS count
-        ORDER BY count DESC LIMIT $limit`,
-    list_entities: `
-        MATCH (e:Entity {indexName:$indexName})
-        WHERE ($type IS NULL OR toLower(e.type) = toLower($type))
-          AND ($entity IS NULL OR toLower(e.name) CONTAINS toLower($entity)
-               OR any(a IN coalesce(e.aliases, []) WHERE toLower(a) CONTAINS toLower($entity)))
-        OPTIONAL MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e)
-        WHERE $docIds IS NULL OR c.documentId IN $docIds
-        WITH e, collect(DISTINCT c.page) AS pages
-        WHERE $docIds IS NULL OR size(pages) > 0
-        RETURN e.name AS name, e.type AS type, e.aliases AS aliases, e.description AS description, pages[0..10] AS pages
-        ORDER BY size(pages) DESC, name LIMIT $limit`,
-    neighbors: (hops) => `
-        MATCH (a:Entity {indexName:$indexName}) WHERE a.name IN $names
-        MATCH (a)-[rels:RELATES_TO*1..${hops}]-(b:Entity {indexName:$indexName})
-        WHERE all(r IN rels WHERE ${REL_FILTER})
-        RETURN DISTINCT [r IN rels | ${TRIPLE}] AS triples
-        LIMIT $limit`,
-    path: (hops) => `
-        MATCH (a:Entity {indexName:$indexName}) WHERE a.name IN $names
-        MATCH (b:Entity {indexName:$indexName}) WHERE b.name IN $targets AND a <> b
-        MATCH p = allShortestPaths((a)-[:RELATES_TO*..${hops}]-(b))
-        WHERE all(r IN relationships(p) WHERE $docIds IS NULL OR r.documentId IN $docIds)
-        RETURN [r IN relationships(p) | ${TRIPLE}] AS triples, length(p) AS hops
-        ORDER BY hops LIMIT $limit`,
-    // Fallback when no explicit relation chain exists: entities that appear in
-    // the same passage are connected through that passage (Entity <-MENTIONS-
-    // Chunk -MENTIONS-> Entity), possibly combined with explicit relations.
-    coMentionPath: (maxRels) => `
-        MATCH (a:Entity {indexName:$indexName}) WHERE a.name IN $names
-        MATCH (b:Entity {indexName:$indexName}) WHERE b.name IN $targets AND a <> b
-        MATCH p = shortestPath((a)-[:RELATES_TO|MENTIONS*..${maxRels}]-(b))
-        WHERE all(n IN nodes(p) WHERE NOT n:Chunk OR $docIds IS NULL OR n.documentId IN $docIds)
-          AND all(r IN relationships(p) WHERE type(r) = 'MENTIONS' OR $docIds IS NULL OR r.documentId IN $docIds)
-        RETURN [n IN nodes(p) | CASE WHEN n:Chunk
-                    THEN {chunk: n.id, page: n.page, pageEnd: n.pageEnd, documentId: n.documentId}
-                    ELSE {entity: n.name} END] AS nodes,
-               [r IN relationships(p) | {kind: type(r), relation: r.type, start: startNode(r).name, end: endNode(r).name,
-                    evidence: r.evidence, pages: r.pages, chunkIds: r.chunkIds, documentId: r.documentId}] AS rels,
-               length(p) AS length
-        ORDER BY length LIMIT $limit`,
-};
 
 function graphDocIds(documents) {
     const ids = (documents || []).map((d) => String(d.documentId)).filter(Boolean);
@@ -497,7 +436,7 @@ export function createGraphTool(indexName, { documents = [], graphClient = graph
             }
             if (typeof cypher !== 'string') return JSON.stringify({ error: `Unknown operation "${operation}"` });
 
-            console.log(`Querying graph: ${operation}`, params.entity ?? '', params.target ?? '');
+            logger.debug(`Querying graph: ${operation}`, params.entity ?? '', params.target ?? '');
             const res = await graphClient.queryGraph(indexName, cypher, params);
             const out = { operation, ...res };
             if (operation === 'neighbors' || operation === 'path') {
@@ -522,7 +461,7 @@ export function createGraphTool(indexName, { documents = [], graphClient = graph
                 entity: z.string().optional().describe('Entity name, alias or abbreviation'),
                 target: z.string().optional().describe('Second entity, for "path"'),
                 type: z.string().optional().describe('Entity type filter, for "list_entities"'),
-                relationType: z.string().optional().describe('Relation label filter, e.g. OWNS_STAKE_IN, RATED_BY'),
+                relationType: z.string().optional().describe('Relation label filter, e.g. PARENT_OF, EMPLOYED_BY, OWNS'),
                 hops: z.number().int().min(1).max(5).optional().describe('Traversal depth (neighbors default 1, path default 4)'),
                 limit: z.number().int().min(1).max(100).optional().describe('Max rows (default 25)'),
             }),
@@ -549,7 +488,7 @@ export function createExploreRelationshipTool(indexName, { documents = [], graph
             const maxHops = Math.min(Math.max(Number(hops) || 4, 1), 5);
             const relType = normalizeRelationType(relationType);
             const base = { docIds, relationType: relType };
-            console.log('Exploring relationships between:', mentions.join(' | '));
+            logger.debug('Exploring relationships between:', mentions.join(' | '));
 
             // 1. Entity linking.
             const linked = [];
@@ -629,8 +568,8 @@ export function createExploreRelationshipTool(indexName, { documents = [], graph
                 'multi-hop connecting chains between each pair with relation labels, evidence and page citations, ' +
                 'each entity\'s direct relations, and the source passages.',
             schema: z.object({
-                entities: z.array(z.string()).min(1).max(5).describe('Entity names from the question, e.g. ["Repco Bank", "ICRA", "commercial paper"]'),
-                relationType: z.string().optional().describe('Only follow this relation label (e.g. OWNS_STAKE_IN)'),
+                entities: z.array(z.string()).min(1).max(5).describe('Entity names from the question, e.g. ["Acme Corp", "Jane Smith", "the 2019 merger"]'),
+                relationType: z.string().optional().describe('Only follow this relation label (e.g. PARENT_OF)'),
                 hops: z.number().int().min(1).max(5).optional().describe('Maximum chain length between two entities (default 4)'),
             }),
         }
@@ -647,7 +586,7 @@ export function createCompareDocumentsTool(indexName, { documents = [], graphCli
             const nameFor = (id) => (documents || []).find((d) => String(d.documentId) === String(id))?.name ?? id;
             const lines = [];
             lines.push(`Documents in the knowledge graph (${docs.length}):`);
-            for (const d of docs) lines.push(`  - ${nameFor(d.documentId) || d.name}`);
+            for (const d of docs) lines.push(`  - ${nameFor(d.documentId)}`);
             lines.push('');
             if (shared.length === 0) {
                 lines.push('No shared entities found across documents in the knowledge graph.');
@@ -659,7 +598,7 @@ export function createCompareDocumentsTool(indexName, { documents = [], graphCli
             }
             return JSON.stringify({
                 summary: lines.join('\n'),
-                documents: docs.map((d) => ({ name: nameFor(d.documentId) || d.name, documentId: d.documentId })),
+                documents: docs.map((d) => ({ name: nameFor(d.documentId), documentId: d.documentId })),
                 sharedEntities: shared.map((e) => ({ ...e, docs: e.docs.map(nameFor) })),
                 count: docs.length,
             });
@@ -691,22 +630,9 @@ export function createRelatedEntitiesTool(indexName, { documents = [], graphClie
                 return JSON.stringify({ entity: name, relations: [], context: '', count: 0, message: `No entity matching "${name}" in the knowledge graph.` });
             }
             const params = { names, relationType: normalizeRelationType(relationType), docIds };
-            console.log('Querying related entities for:', names.join(', '));
-            const relRes = await graphClient.queryGraph(indexName,
-                `MATCH (a:Entity {indexName:$indexName})-[r:RELATES_TO]-(b:Entity {indexName:$indexName})
-                 WHERE a.name IN $names AND ${REL_FILTER}
-                 RETURN DISTINCT ${TRIPLE} AS hop, coalesce(r.weight, 1) AS weight
-                 ORDER BY weight DESC
-                 LIMIT 50`,
-                params);
-            const chunkRes = await graphClient.queryGraph(indexName,
-                `MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e:Entity {indexName:$indexName})
-                 WHERE e.name IN $names
-                   AND ($docIds IS NULL OR c.documentId IN $docIds)
-                 RETURN DISTINCT c.documentId AS documentId, c.page AS page, c.pageEnd AS pageEnd, c.text AS text, c.index AS idx
-                 ORDER BY documentId, idx
-                 LIMIT 12`,
-                params);
+            logger.debug('Querying related entities for:', names.join(', '));
+            const relRes = await graphClient.queryGraph(indexName, RELATED_RELATIONS, params);
+            const chunkRes = await graphClient.queryGraph(indexName, ENTITY_PASSAGES, params);
             const chunks = (chunkRes.records || []).map((c) => ({
                 source: sourceName({ documentId: c.documentId }, documents),
                 page: c.page,
@@ -829,7 +755,7 @@ export function createCalculatorTool() {
         {
             name: 'calculate',
             description:
-                'Perform mathematical calculations (percentages, interest, EMI, fees, limits, growth rates). ' +
+                'Perform mathematical calculations (percentages, totals, differences, ages, durations, growth rates, interest). ' +
                 'Use this for any numeric computation. Supports + - * /, powers (** or ^), percentages ("12%" means 0.12), ' +
                 'parentheses, and Math functions (pow, sqrt, log, exp, round, min, max, abs). ' +
                 'Write numbers without thousands separators. ' +

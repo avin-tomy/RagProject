@@ -1,6 +1,6 @@
 import express from 'express';
 import multer from 'multer';
-import path from 'node:path';
+import mongoose from 'mongoose';
 import fs from 'node:fs';
 import { User } from '../models/User.js';
 import { Pdf, graphState } from '../models/Pdf.js';
@@ -8,6 +8,7 @@ import { authMiddleware } from '../middleware/auth.js';
 import { withDisplayNames } from '../utils/displayNames.js';
 import { MAX_PDFS_PER_USER, MAX_PENDING_PER_USER } from '../config.js';
 import * as graph from '../graph/graph.js';
+import { logger } from '../utils/logger.js';
 
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const PENDING_STATUSES = ['uploading', 'queued', 'indexing'];
@@ -25,6 +26,11 @@ function formatSize(bytes) {
  */
 export function createPdfRouter({ jobs, uploadsDir }) {
     const router = express.Router();
+
+    // Malformed ids are "not found", not a database error.
+    router.param('id', (req, res, next, id) => (
+        mongoose.isValidObjectId(id) ? next() : res.status(404).json({ error: 'Not found' })
+    ));
 
     const upload = multer({
         storage: multer.diskStorage({
@@ -70,7 +76,8 @@ export function createPdfRouter({ jobs, uploadsDir }) {
             if (error) return res.status(429).json({ error });
             next();
         } catch (err) {
-            res.status(500).json({ error: err.message });
+            logger.error(`${req.method} ${req.originalUrl} failed:`, err);
+            res.status(500).json({ error: 'Request failed. Please try again.' });
         }
     }
 
@@ -125,12 +132,11 @@ export function createPdfRouter({ jobs, uploadsDir }) {
                 userId: user._id,
                 originalName: req.file.originalname,
                 storedPath: req.file.path,
-                docName: path.basename(req.file.path),
                 size: req.file.size,
                 status: 'queued',
                 graphRequested: buildGraph && graph.isGraphConfigured(),
                 graphEnabled: false,
-                indexName: user.pineconeIndexName,
+                tenantKey: user.tenantKey,
                 ...(buildGraph && !graph.isGraphConfigured()
                     ? { warning: 'Knowledge graph not built: Neo4j is not configured on the server.' }
                     : {}),
@@ -140,8 +146,8 @@ export function createPdfRouter({ jobs, uploadsDir }) {
             res.json({ pdf: serializePdf(pdf.toObject()) });
         } catch (err) {
             await removeUpload();
-            console.error('Upload error:', err);
-            res.status(500).json({ error: err.message || 'Upload failed' });
+            logger.error('Upload error:', err);
+            res.status(500).json({ error: 'Upload failed. Please try again.' });
         }
     });
 
@@ -151,7 +157,8 @@ export function createPdfRouter({ jobs, uploadsDir }) {
             const pdfs = await Pdf.find({ userId: req.user.id }).sort({ createdAt: -1 }).lean();
             res.json({ pdfs: withDisplayNames(pdfs).map(serializePdf), graph: graphStatus() });
         } catch (err) {
-            res.status(500).json({ error: err.message });
+            logger.error(`${req.method} ${req.originalUrl} failed:`, err);
+            res.status(500).json({ error: 'Request failed. Please try again.' });
         }
     });
 
@@ -168,7 +175,8 @@ export function createPdfRouter({ jobs, uploadsDir }) {
             jobs.enqueueIndex(pdf);
             res.json({ ok: true });
         } catch (err) {
-            res.status(500).json({ error: err.message });
+            logger.error(`${req.method} ${req.originalUrl} failed:`, err);
+            res.status(500).json({ error: 'Request failed. Please try again.' });
         }
     });
 
@@ -194,7 +202,8 @@ export function createPdfRouter({ jobs, uploadsDir }) {
             jobs.enqueueGraph(pdf);
             res.json({ ok: true, message: 'Graph build queued' });
         } catch (err) {
-            res.status(500).json({ error: err.message });
+            logger.error(`${req.method} ${req.originalUrl} failed:`, err);
+            res.status(500).json({ error: 'Request failed. Please try again.' });
         }
     });
 
@@ -208,7 +217,8 @@ export function createPdfRouter({ jobs, uploadsDir }) {
             await jobs.cleanupDocument(pdf);
             res.json({ ok: true });
         } catch (err) {
-            res.status(500).json({ error: err.message });
+            logger.error(`${req.method} ${req.originalUrl} failed:`, err);
+            res.status(500).json({ error: 'Request failed. Please try again.' });
         }
     });
 

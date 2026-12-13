@@ -1,15 +1,12 @@
 {
   "name": "node-pdf-rag",
   "version": "1.0.0",
-  "description": "PDF RAG app using OpenRouter models and Pinecone",
+  "description": "Multi-user PDF question answering with agentic RAG and a knowledge graph (OpenRouter, Pinecone, Neo4j)",
   "private": true,
   "type": "module",
   "main": "src/server.js",
   "scripts": {
     "build": "cd frontend && npm install && npm run build",
-    "index": "node scripts/index-pdf.js",
-    "reset": "node scripts/reset.js",
-    "migrate:pinecone": "node scripts/migratePinecone.js",
     "server": "node src/server.js",
     "start": "node src/server.js",
     "test": "npm run test:syntax && node --test tests/*.test.js",

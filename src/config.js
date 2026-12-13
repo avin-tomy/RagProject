@@ -6,11 +6,9 @@ import { Pinecone } from '@pinecone-database/pinecone';
 // through its OpenAI-compatible API. Only OPENROUTER_API_KEY is needed.
 const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
 
-if (process.env.LLM_PROVIDER && process.env.LLM_PROVIDER.trim().toLowerCase() !== 'openrouter') {
-    console.warn(
-        `LLM_PROVIDER="${process.env.LLM_PROVIDER}" is ignored: this app only uses OpenRouter. ` +
-        'Pick any model available on OpenRouter with OPENROUTER_CHAT_MODEL / OPENROUTER_EMBEDDING_MODEL.'
-    );
+function positiveIntEnv(name, fallback) {
+    const n = Number(process.env[name]);
+    return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
 // Model names — overridable via env for easy experimentation.
@@ -31,10 +29,8 @@ export const DEFAULT_SCORE_THRESHOLD = 0.1;
 export const DEFAULT_TOP_K = Number(process.env.TOP_K) || 6;
 export const DEFAULT_MAX_HISTORY_MESSAGES = 10;
 
-function positiveIntEnv(name, fallback) {
-    const n = Number(process.env[name]);
-    return Number.isInteger(n) && n > 0 ? n : fallback;
-}
+// How many tool-calling rounds the agent may take per question.
+export const AGENT_MAX_STEPS = positiveIntEnv('AGENTIC_MAX_STEPS', 8);
 
 // ---- Multi-user / multi-PDF limits (all overridable via env) ----
 // PDFs a user may keep in their workspace.
@@ -54,6 +50,12 @@ export const GRAPH_MAX_RELATIONSHIPS = positiveIntEnv('GRAPH_MAX_RELATIONSHIPS',
 export const CHUNK_CACHE_MAX_USERS = positiveIntEnv('CHUNK_CACHE_MAX_USERS', 50);
 export const CHUNK_CACHE_MAX_MB = positiveIntEnv('CHUNK_CACHE_MAX_MB', 200);
 export const CHUNK_CACHE_TTL_MINUTES = positiveIntEnv('CHUNK_CACHE_TTL_MINUTES', 15);
+// Usage limits: every question costs several paid model calls.
+export const QUESTIONS_PER_MINUTE = positiveIntEnv('QUESTIONS_PER_MINUTE', 6);
+export const QUESTIONS_PER_DAY = positiveIntEnv('QUESTIONS_PER_DAY', 100);
+// Login / signup attempts per IP address.
+export const AUTH_ATTEMPTS_PER_15_MIN = positiveIntEnv('AUTH_ATTEMPTS_PER_15_MIN', 20);
+export const SIGNUPS_PER_IP_PER_DAY = positiveIntEnv('SIGNUPS_PER_IP_PER_DAY', 5);
 // Failed uploads keep their file for "Retry" this long.
 export const FAILED_UPLOAD_RETENTION_DAYS = positiveIntEnv('FAILED_UPLOAD_RETENTION_DAYS', 7);
 
@@ -67,19 +69,13 @@ export function requireEnv(name) {
     return value.trim();
 }
 
-export function getProviderEnv() {
-    return requireEnv('OPENROUTER_API_KEY');
-}
-
-export function getIndexName() {
-    const indexName = requireEnv('PINECONE_INDEX_NAME');
-    if (!INDEX_NAME_PATTERN.test(indexName)) {
-        throw new Error(
-            `PINECONE_INDEX_NAME "${indexName}" is invalid. Use 1-45 lowercase letters, ` +
-            'digits, or hyphens, starting and ending with a letter or digit.'
-        );
+/** Secret for signing login tokens; at least 32 characters. */
+export function getJwtSecret() {
+    const secret = process.env.JWT_SECRET;
+    if (!secret || secret.length < 32) {
+        throw new Error('JWT_SECRET must be set to a strong secret of at least 32 characters');
     }
-    return indexName;
+    return secret;
 }
 
 export const DEFAULT_SHARED_INDEX_NAME = 'rag-shared';
@@ -124,9 +120,8 @@ export function isNotFoundError(err) {
         /\b404\b/.test(err instanceof Error ? err.message : String(err));
 }
 
-const EXPLICIT_DIMENSION = process.env.EMBEDDING_DIMENSION
-    ? Number(process.env.EMBEDDING_DIMENSION)
-    : null;
+// Only sent to the embedding API when set explicitly (not every model accepts it).
+const EXPLICIT_DIMENSION = Number(process.env.EMBEDDING_DIMENSION) || null;
 
 function openRouterConfiguration() {
     return {
@@ -139,11 +134,7 @@ function openRouterConfiguration() {
     };
 }
 
-/**
- * @param {{ purpose?: 'document' | 'query' }} [_options] accepted for call-site
- *   clarity; OpenRouter embedding models use one mode for both.
- */
-export function createEmbeddingModel(_options = {}) {
+export function createEmbeddingModel() {
     return new OpenAIEmbeddings({
         apiKey: requireEnv('OPENROUTER_API_KEY'),
         model: EMBEDDING_MODEL,
@@ -154,11 +145,12 @@ export function createEmbeddingModel(_options = {}) {
 }
 
 export function createChatModel() {
-    return createChatModelWithTemp(0.3);
-}
-
-export function createRewriteModel() {
-    return createChatModelWithTemp(0);
+    return new ChatOpenAI({
+        apiKey: requireEnv('OPENROUTER_API_KEY'),
+        model: CHAT_MODEL,
+        temperature: 0.3,
+        configuration: openRouterConfiguration(),
+    });
 }
 
 export function createExtractionModel() {
@@ -168,15 +160,6 @@ export function createExtractionModel() {
         temperature: 0,
         configuration: openRouterConfiguration(),
         modelKwargs: { response_format: { type: 'json_object' } },
-    });
-}
-
-function createChatModelWithTemp(temperature) {
-    return new ChatOpenAI({
-        apiKey: requireEnv('OPENROUTER_API_KEY'),
-        model: CHAT_MODEL,
-        temperature,
-        configuration: openRouterConfiguration(),
     });
 }
 

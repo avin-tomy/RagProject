@@ -57,7 +57,7 @@ export default function UploadZone({ onUpload }) {
         />
       </div>
       {errors.length > 0 && (
-        <div className="alert error" style={{ marginTop: 12 }}>
+        <div className="alert error spaced">
           {errors.map((msg, i) => <div key={i}>{msg}</div>)}
         </div>
       )}

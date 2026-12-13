@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
+const MIN_PASSWORD = 8; // same as the server
+
 export default function Signup() {
   const { signup } = useAuth();
   const navigate = useNavigate();
@@ -15,10 +17,10 @@ export default function Signup() {
   const submit = async (e) => {
     e.preventDefault();
     setError('');
-    if (password.length < 6) { setError('Password must be at least 6 characters.'); return; }
+    if (password.length < MIN_PASSWORD) { setError(`Password must be at least ${MIN_PASSWORD} characters.`); return; }
     if (password !== confirm) { setError('Passwords do not match.'); return; }
     setBusy(true);
-    const res = await new Promise(r => setTimeout(() => r(signup(name, email, password)), 400));
+    const res = await signup(name, email, password);
     setBusy(false);
     if (!res.ok) setError(res.error);
     else navigate('/dashboard');
@@ -45,7 +47,7 @@ export default function Signup() {
           </div>
           <div className="field">
             <label>Password</label>
-            <input type="password" value={password} onChange={e => setPassword(e.target.value)} required placeholder="At least 6 characters" />
+            <input type="password" value={password} onChange={e => setPassword(e.target.value)} required minLength={MIN_PASSWORD} placeholder={`At least ${MIN_PASSWORD} characters`} />
           </div>
           <div className="field">
             <label>Confirm password</label>
