@@ -202,7 +202,7 @@ src/                     Backend (Node.js, Express, ES modules)
   jobs/                  Background work
     jobQueue.js          Queue with global and per-user concurrency
     pdfJobs.js           Indexing and graph jobs, retries, restart recovery
-  models/                Mongoose models: User, Pdf, Chunk (+ a startup field-rename migration)
+  models/                Mongoose models: User, Pdf, Chunk
   middleware/            Auth (JWT) and rate limiting
   utils/                 Small helpers: retry, limiter, logger, display names, page questions
 scripts/

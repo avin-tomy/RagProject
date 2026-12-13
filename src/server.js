@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { mkdirSync } from 'node:fs';
 
 import { loadChunksForPdfs } from './models/Chunk.js';
-import { renameTenantKeyFields } from './models/migrations.js';
 import {
     getJwtSecret,
     getSharedIndexName,
@@ -92,8 +91,6 @@ const jobs = createPdfJobs({
 try {
     await mongoose.connect(process.env.MONGODB_URI);
     logger.info('Connected to MongoDB Atlas');
-
-    await renameTenantKeyFields();
 
     // Neo4j connects in the background so the site is up immediately, even
     // while a paused hosted instance (e.g. Aura Free) takes ~30 s to wake.
