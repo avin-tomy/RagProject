@@ -101,7 +101,13 @@ The app is tuned for questions about how things are connected (family trees, own
 
 - **Knowledge graph per upload**: tick "Build knowledge graph" when uploading (unticked by default), or click "Build Graph" on an indexed PDF later. Relationship tools need a graph for the PDF; without one the agent falls back to searching each pair of entities. The PDF is searchable immediately; the graph is built in the background.
 - **Alias resolution**: abbreviations defined in the document ("World Health Organization (WHO)"), aliases reported by the extraction model, and acronym matching merge "WHO" and "World Health Organization" into one node, so chains do not break. An alias claimed by several different entities ("the Company", "Mr. Smith" for father and son) is ambiguous and never merges them. Names already in the graph from other documents are reused, which links documents together.
+- **People resolution**: passages are extracted independently, so one person can appear as "Daniel", "Daniel Vance" and "Daniel Ashcombe-Vance", or under a maiden and a married name. For each group of people sharing a first name, the model sees what the document says about each of them (descriptions, relations) and decides which names are the same person and who each first-name-only mention is; unclear cases are not merged. If that call fails, a first name used by only one person in the document is resolved by rule. Titles ("Mrs. Okafor", who may be a spouse) and surnames alone are never used to merge people.
+- **Normalised relations**: one direction and one label per fact (a child with more than two parents keeps the married pair or the best-supported two; a biological-parent edge that repeats a parent edge is dropped). CHILD_OF / SON_OF / DAUGHTER_OF become PARENT_OF (parent → child), ADOPTED_BY becomes ADOPTED, MARRIED / HUSBAND_OF become SPOUSE_OF; symmetric relations are stored once. The lost nuance ("father", "daughter") is kept as a detail. When the model reverses a relation, the direction supported by more passages wins.
+- **Dates and amounts on relations, not as nodes**: "35%", "1998-2011", "divorced 2001" are stored on the edge and shown on every hop. Date and amount nodes would be hubs that connect unrelated people. Descriptions of unnamed people ("Gemma's partner") are not stored as people.
+- **Computed kinship**: for two people, `explore_relationship` computes their family relationship from the parent edges (nearest common ancestors, generations on each side): "first cousin once removed", "half-brother", "great-aunt", adoptive lines, and in-laws through a spouse (every route, shortest first), with both lines of descent for verification. When a biological-only parent changes the answer, the legal and the biological relationship are both given. Gender comes from the extracted details ("father", "daughter"); siblings whose parents are never named share an unnamed parent, so their nephews and cousins are still found.
+- **Meaningful paths**: chains through people and organisations are searched first, so "both live in Norwich" does not hide the real family or ownership chain.
 - **Dense passages** (family tables, lists of connections) whose extraction reply is malformed are retried one passage at a time, then in halves, so they are not missing from the graph.
+- **Safe rebuilds**: a document's previous graph is replaced only after extraction succeeded; if most passages fail (model outage), the previous graph is kept.
 - **Provenance on every relation**: evidence quotes, source chunks and page numbers, so each hop of an answer can be cited.
 - **Entity linking** from the question via a Neo4j full-text index over names and aliases (exact, alias and fuzzy matches).
 - **Agent playbook** for relationship questions: explore all entities at once, confirm each hop in its source passage, search for missing links, and answer hop by hop, separating stated links from inferred ones.
@@ -188,7 +194,10 @@ src/                     Backend (Node.js, Express, ES modules)
     graph.js             Connection management, schema, writes, read-only queries, entity linking
     queries.js           Fixed, tenant-scoped Cypher used by the agent's graph tools
     graphBuilder.js      Graph construction: extraction, canonicalization, provenance
-    graphAliases.js      Abbreviation and alias resolution
+    graphAliases.js      Abbreviation, alias and first-name resolution
+    peopleResolver.js    Model-based resolution of name variants and ambiguous first names
+    graphNormalize.js    Canonical entity types, relation labels and directions
+    kinship.js           Family relationships computed from parent edges
     entityExtractor.js   LLM extraction calls (server-wide concurrency limit)
   jobs/                  Background work
     jobQueue.js          Queue with global and per-user concurrency

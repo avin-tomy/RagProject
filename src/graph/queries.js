@@ -6,7 +6,7 @@
 // timeout. Free-form Cypher could read other users' data (all users share
 // one Neo4j database) and small models often generate invalid queries.
 
-export const TRIPLE = `{from: startNode(r).name, relation: r.type, to: endNode(r).name, evidence: r.evidence, pages: r.pages, chunkIds: r.chunkIds, documentId: r.documentId}`;
+export const TRIPLE = `{from: startNode(r).name, relation: r.type, to: endNode(r).name, evidence: r.evidence, pages: r.pages, chunkIds: r.chunkIds, documentId: r.documentId, dates: r.dates, details: r.details}`;
 
 export const REL_FILTER = `($docIds IS NULL OR r.documentId IN $docIds) AND ($relationType IS NULL OR r.type = $relationType)`;
 
@@ -45,6 +45,18 @@ export const GRAPH_OPERATIONS = {
         WHERE all(r IN relationships(p) WHERE $docIds IS NULL OR r.documentId IN $docIds)
         RETURN [r IN relationships(p) | ${TRIPLE}] AS triples, length(p) AS hops
         ORDER BY hops LIMIT $limit`,
+    // Like "path", but every entity between the two ends is a person or an
+    // organisation. Places, concepts and documents are hubs that make
+    // unrelated people look connected ("both LOCATED_IN Norwich"), and a
+    // 2-hop hub path would otherwise hide the real 3-hop family chain.
+    peoplePath: (hops) => `
+        MATCH (a:Entity {indexName:$indexName}) WHERE a.name IN $names
+        MATCH (b:Entity {indexName:$indexName}) WHERE b.name IN $targets AND a <> b
+        MATCH p = allShortestPaths((a)-[:RELATES_TO*..${hops}]-(b))
+        WHERE all(r IN relationships(p) WHERE $docIds IS NULL OR r.documentId IN $docIds)
+          AND all(n IN nodes(p)[1..-1] WHERE n.type IN ['Person', 'Organization'])
+        RETURN [r IN relationships(p) | ${TRIPLE}] AS triples, length(p) AS hops
+        ORDER BY hops LIMIT $limit`,
     // Fallback when no explicit relation chain exists: entities that appear in
     // the same passage are connected through that passage (Entity <-MENTIONS-
     // Chunk -MENTIONS-> Entity), possibly combined with explicit relations.
@@ -58,7 +70,8 @@ export const GRAPH_OPERATIONS = {
                     THEN {chunk: n.id, page: n.page, pageEnd: n.pageEnd, documentId: n.documentId}
                     ELSE {entity: n.name} END] AS nodes,
                [r IN relationships(p) | {kind: type(r), relation: r.type, start: startNode(r).name, end: endNode(r).name,
-                    evidence: r.evidence, pages: r.pages, chunkIds: r.chunkIds, documentId: r.documentId}] AS rels,
+                    evidence: r.evidence, pages: r.pages, chunkIds: r.chunkIds, documentId: r.documentId,
+                    dates: r.dates, details: r.details}] AS rels,
                length(p) AS length
         ORDER BY length LIMIT $limit`,
 };
@@ -79,3 +92,11 @@ export const ENTITY_PASSAGES = `
     RETURN DISTINCT c.documentId AS documentId, c.page AS page, c.pageEnd AS pageEnd, c.text AS text, c.index AS idx
     ORDER BY documentId, idx
     LIMIT 12`;
+
+/** Parent and marriage edges, for computing kinship (graph/kinship.js). */
+export const FAMILY_EDGES = `
+    MATCH (a:Entity {indexName:$indexName})-[r:RELATES_TO]->(b:Entity {indexName:$indexName})
+    WHERE r.type IN ['PARENT_OF', 'ADOPTED', 'BIOLOGICAL_PARENT_OF', 'STEP_PARENT_OF', 'SPOUSE_OF', 'SIBLING_OF']
+      AND ($docIds IS NULL OR r.documentId IN $docIds)
+    RETURN a.name AS from, b.name AS to, r.type AS type, r.details AS details
+    LIMIT 20000`;

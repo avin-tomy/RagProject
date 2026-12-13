@@ -6,7 +6,7 @@ import { logger } from '../utils/logger.js';
 // database holds every user's graph):
 //   (:Document {documentId})<-[:PART_OF]-(:Chunk {id: "<documentId>-<n>"})
 //   (:Chunk)-[:MENTIONS]->(:Entity {name, type, aliases})
-//   (:Entity)-[:RELATES_TO {type, documentId, evidence, chunkIds, pages}]->(:Entity)
+//   (:Entity)-[:RELATES_TO {type, documentId, evidence, chunkIds, pages, dates, details}]->(:Entity)
 
 export const ENTITY_SEARCH_INDEX = 'entity_search';
 export const GRAPH_QUERY_TIMEOUT_MS = 15000;
@@ -275,6 +275,8 @@ export async function batchUpsertRelations(tenantKey, relations, documentId) {
             evidences: r.evidences || (r.evidence ? [r.evidence] : []),
             chunkIds: r.chunkIds || [],
             pages: r.pages || [],
+            dates: r.dates || [],
+            details: r.details || [],
             weight: r.weight || 1,
         });
     }
@@ -293,6 +295,8 @@ export async function batchUpsertRelations(tenantKey, relations, documentId) {
              r.evidences = row.evidences,
              r.chunkIds = row.chunkIds,
              r.pages = row.pages,
+             r.dates = row.dates,
+             r.details = row.details,
              r.weight = row.weight`,
         { tenantKey, rows, documentId }
     );

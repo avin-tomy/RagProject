@@ -149,9 +149,14 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
                 return;
             }
             logger.error('Graph build failed for', pdf._id.toString(), err.message);
+            // The builder only replaces a graph after extraction succeeded, so
+            // a failed rebuild leaves the previous graph usable.
+            const hadGraph = Boolean(pdf.graphEnabled);
             await update(pdf._id, {
-                status: 'indexed', phase: 'done', progress: 100, graphEnabled: false,
-                warning: `Knowledge graph not built: ${err.message}`,
+                status: 'indexed', phase: 'done', progress: 100, graphEnabled: hadGraph,
+                warning: hadGraph
+                    ? `Knowledge graph rebuild failed (${err.message}); the previous graph is still used. Click "Build Graph" to try again.`
+                    : `Knowledge graph not built: ${err.message}. Click "Build Graph" to try again.`,
             });
         }
         if (!(await Pdf.exists({ _id: pdf._id }))) {

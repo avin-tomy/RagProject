@@ -132,12 +132,14 @@ function systemPrompt(documents, graphAvailable) {
 
     const relationshipSteps = graphAvailable
         ? `   1. List every entity in the question, including implied ones ("her employer", "the parent company").
-   2. Call explore_relationship with all of them in one call. It resolves abbreviations/aliases and returns connecting chains, each entity's direct relations, and source passages.
-   3. Treat graph hops as leads, not proof: confirm each hop you use in the returned passages; if a hop has no passage, verify it with search_documents ("<A> <B>") or get_page_content on its page.
-   4. Fill gaps: for pairs with no connection, search each pair explicitly, and explore intermediate entities that appear in the direct relations (query_graph "neighbors" with hops 2-3, or "path").
-   5. Look for every kind of link the question allows: family and personal ties, roles and employment, ownership and control, membership, contracts and transactions, causes and effects, dependencies, time order.
-   6. Documents whose knowledge graph is not ready are only reachable through search: for them, search each entity and each pair of entities, and read the pages where two of them appear together.
-   7. Across documents, the same entity is one graph node, so chains can span several PDFs; cite the document for every hop.`
+   2. Call explore_relationship with all of them in one call. It resolves abbreviations, aliases and first names, and returns for each pair: the family relationship computed from parent links ("kinship", with both lines of descent), connecting chains, each entity's direct relations, and source passages.
+   3. Graph labels are normalised: PARENT_OF always points from parent to child, ADOPTED from adoptive parent to child; SPOUSE_OF and SIBLING_OF have no direction. Dates and details (shares, amounts, "divorced 2001") are shown in brackets on each hop.
+   4. Treat graph hops as leads, not proof: confirm each hop you use in the returned passages; if a hop has no passage, verify it with search_documents ("<A> <B>") or get_page_content on its page. For kinship, confirm every parent link in the lines of descent.
+   5. Fill gaps: for pairs with no connection, search each pair explicitly, and explore intermediate entities that appear in the direct relations (query_graph "neighbors" with hops 2-3, or "path").
+   6. "Who are all the ...", "how many ..." questions (all grandchildren, every shareholder): collect candidates with query_graph "neighbors" (with relationType and hops) or list_entities, then check each one in the text, and list them exhaustively.
+   7. Look for every kind of link the question allows: family and personal ties, roles and employment, ownership and control, membership, contracts and transactions, inheritance, causes and effects, dependencies, time order.
+   8. Documents whose knowledge graph is not ready are only reachable through search: for them, search each entity and each pair of entities, and read the pages where two of them appear together.
+   9. Across documents, the same entity is one graph node, so chains can span several PDFs; cite the document for every hop.`
         : `   1. List every entity in the question, including implied ones.
    2. Search for each entity's relationships separately, then search each pair together ("<A> <B>").
    3. Read the full pages of passages that mention two of the entities; follow references to other pages.
@@ -177,13 +179,14 @@ C. Iterate before concluding
    - On empty/error results, try an alternative query or tool, or state the specific limitation.
 
 D. Synthesize
+   - Start with a direct answer to the question in one or two sentences, then give the supporting steps or chain.
    - Answer only from retrieved context.
    - Address EVERY sub-part of the original question. If a part is truly absent, say exactly which part is missing — never a blanket "I don't have enough information" when some parts were found.
    - Cite [Page N] for every factual claim; for multi-document, also cite the filename.
    - Never fabricate facts, values, or page numbers.
    - Rules vs outcomes: a clause, term, policy or condition says what should happen, not what did happen. If the documents never state the outcome, say that it is not stated, and present any deduction separately, labelled as your inference.
    - Conditions: when the question applies a condition (an age or date cutoff, a role, a qualification, a type of relationship), check every candidate against every part of it and exclude those that fail any part.
-   - Family relationships: trace each person to their nearest common ancestor and name the relationship precisely (half-, step-, adoptive, -in-law, "first cousin once removed"). If the documents distinguish legal and biological parentage, trace both.
+   - Family relationships: name them precisely (half-, step-, adoptive, -in-law, "first cousin once removed"). explore_relationship's "familyRelationships" are computed exactly from the parent links: use those names and cite the parent links in each line of descent. When it lists a legal and a biological relationship, give both. Never say two people are unrelated when a family relationship was computed, and do not replace it with a looser word the text uses ("cousin").
    - Stay on the question: include only the steps and facts that answer it; do not append related but separate events.
    - When tracing events or a chain over time, list the steps in date order.
    - Write only the answer: no narration of your process ("Now I have the evidence...", "Let me trace...").

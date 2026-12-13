@@ -177,12 +177,23 @@ export function buildAliasResolver(mentions, { existing = [], definitions = [], 
         }
     }
 
+    // A surname alone ("Ashcombe") names a family, not a person: as an alias
+    // it would merge relatives and link questions about "the Ashcombes" to
+    // one of them.
+    const surnames = new Set(mentions
+        .filter((m) => /^(person|individual|human|people|character)$/i.test(String(m?.type || '').trim()))
+        .flatMap((m) => [m.name, ...(m.aliases || [])])
+        .map((n) => words(cleanName(n)))
+        .filter((w) => w.length >= 2)
+        .map((w) => w.at(-1).toLowerCase()));
+    const isSurname = (a) => words(cleanName(a)).length === 1 && surnames.has(cleanName(a).toLowerCase());
+
     for (const m of mentions) {
         if (!m?.name) continue;
         note(m.name, m.type);
         for (const a of m.aliases || []) {
             const ak = nameKey(a);
-            if (!ak || PRONOUNS.has(ak) || !unambiguous(a)) continue;
+            if (!ak || PRONOUNS.has(ak) || isSurname(a) || !unambiguous(a)) continue;
             // Generic aliases ("the regulator") only group names inside this
             // document; they are never stored.
             note(a, m.type, 0);
@@ -227,9 +238,12 @@ export function buildAliasResolver(mentions, { existing = [], definitions = [], 
         if (existingMember) {
             name = existingMember.name;
         } else {
-            // Prefer full names over acronyms, then frequency, then length.
+            // Prefer full names over acronyms and single words ("Marcus
+            // Ashcombe" over "Marcus"), then frequency, then length.
+            const single = (d) => (words(d).length < 2 ? 1 : 0);
             candidates.sort((a, b) =>
                 (isAcronym(a.display) - isAcronym(b.display)) ||
+                (single(a.display) - single(b.display)) ||
                 (b.count - a.count) ||
                 (b.display.length - a.display.length));
             name = candidates[0]?.display || members[0];
@@ -250,4 +264,102 @@ export function buildAliasResolver(mentions, { existing = [], definitions = [], 
     }
 
     return (n) => resolved.get(nameKey(n)) ?? { name: cleanName(n), type: 'Entity', aliases: [] };
+}
+
+// ------------------------------------------------------ short person names
+
+const isPersonType = (t) => /^(person|individual|human|people|character)$/i.test(String(t || '').trim());
+
+/**
+ * Fallback when the model could not resolve a first name (peopleResolver.js):
+ * replace a person's first name used alone ("Charles") with the full name of
+ * the one person in the whole document who has that first name, so a family
+ * is not split into "Charles" and "Charles Ashcombe" nodes. When the document
+ * has several people with that first name, the name is left alone: guessing
+ * from the nearest full name proved wrong (a passage about one Daniel often
+ * mentions another).
+ * Titles with a surname ("Mrs. Okafor") are never resolved: a spouse shares
+ * the surname. The short form is kept as an alias for entity linking.
+ *
+ * @param {Array<{ index: number, entities: Array<{name: string, type?: string, aliases?: string[]}>,
+ *   relations: Array<{from: string, fromType?: string, to: string, toType?: string}> }>} extracted
+ *   per-passage extraction output, `index` = chunk position (modified in place)
+ * @param {{ skip?: Set<string> }} [options] lower-case first names not to touch
+ * @returns {number} how many short names were resolved
+ */
+export function resolveShortPersonNames(extracted, { skip = new Set() } = {}) {
+    const passages = [...extracted].sort((a, b) => a.index - b.index);
+    const isFullName = (n) => words(n).length >= 2;
+
+    // Full person names per passage, and which full names are one person
+    // (the model lists married/maiden names as aliases of one entity).
+    const parent = new Map();
+    const find = (k) => { while (parent.get(k) !== k) k = parent.get(k); return k; };
+    const fullNames = new Map(); // chunk index -> Map(key -> display)
+    const displayOf = new Map(); // key -> display (first seen)
+    for (const p of passages) {
+        const names = new Map();
+        const note = (n, type) => {
+            const display = cleanName(n);
+            if (!isPersonType(type) || !isFullName(display)) return null;
+            const k = nameKey(display);
+            if (!parent.has(k)) parent.set(k, k);
+            if (!displayOf.has(k)) displayOf.set(k, display);
+            names.set(k, display);
+            return k;
+        };
+        for (const e of p.entities) {
+            const own = note(e.name, e.type);
+            for (const a of e.aliases || []) {
+                const k = note(a, e.type);
+                if (own && k && find(k) !== find(own)) parent.set(find(k), find(own));
+            }
+        }
+        for (const r of p.relations) { note(r.from, r.fromType); note(r.to, r.toType); }
+        fullNames.set(p.index, names);
+    }
+
+    const people = (first, indexes) => {
+        const found = new Map(); // person -> one of their full names
+        for (const idx of indexes) {
+            for (const [k, display] of fullNames.get(idx) || []) {
+                if (words(display)[0].toLowerCase() !== first) continue;
+                // Prefer the person's main name (the entity name, not an alias).
+                const root = find(k);
+                const main = displayOf.get(root);
+                found.set(root, main && words(main)[0].toLowerCase() === first ? main : display);
+            }
+        }
+        return [...found.values()];
+    };
+    const all = [...fullNames.keys()];
+
+    let resolved = 0;
+    for (const p of passages) {
+        const cache = new Map();
+        const resolve = (name, type) => {
+            const n = cleanName(name);
+            if (!isPersonType(type) || !n || isFullName(n) || isAcronym(n) || skip.has(n.toLowerCase())) return name;
+            if (!cache.has(n)) {
+                const first = n.toLowerCase();
+                let result = name;
+                const cands = people(first, all);
+                if (cands.length === 1) { result = cands[0]; resolved++; }
+                cache.set(n, result);
+            }
+            return cache.get(n);
+        };
+        for (const e of p.entities) {
+            const full = resolve(e.name, e.type);
+            if (full !== e.name) {
+                e.aliases = [...new Set([...(e.aliases || []), cleanName(e.name)])];
+                e.name = full;
+            }
+        }
+        for (const r of p.relations) {
+            r.from = resolve(r.from, r.fromType);
+            r.to = resolve(r.to, r.toType);
+        }
+    }
+    return resolved;
 }

@@ -7,8 +7,10 @@ import { formatScoreRange } from '../utils/scoreRange.js';
 import { normalizeName } from '../utils/normalize.js';
 import { withRetry } from '../utils/retry.js';
 import { reciprocalRankFusion } from './chunkStore.js';
-import { GRAPH_OPERATIONS, RELATED_RELATIONS, ENTITY_PASSAGES } from '../graph/queries.js';
+import { GRAPH_OPERATIONS, RELATED_RELATIONS, ENTITY_PASSAGES, FAMILY_EDGES } from '../graph/queries.js';
+import { buildFamily, describeKinship, LEGAL_KINDS } from '../graph/kinship.js';
 import { logger } from '../utils/logger.js';
+import { relationLabel } from '../graph/graphNormalize.js';
 
 // ---------------------------------------------------------------------------
 // Document scoping
@@ -342,8 +344,10 @@ function graphDocIds(documents) {
     return ids.length ? ids : null;
 }
 
+// The model may ask for CHILD_OF or MARRIED_TO; the graph stores the
+// canonical label (PARENT_OF, SPOUSE_OF). Traversal ignores direction.
 function normalizeRelationType(relationType) {
-    return relationType?.trim() ? relationType.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_') : null;
+    return relationType?.trim() ? relationLabel(relationType).type : null;
 }
 
 /** Convert a mixed RELATES_TO / MENTIONS path into hops. */
@@ -355,6 +359,7 @@ export function pathToHops(nodes = [], rels = []) {
             hops.push({
                 from: r.start, relation: r.relation, to: r.end, evidence: r.evidence,
                 pages: r.pages || [], chunkIds: r.chunkIds || [], documentId: r.documentId,
+                dates: r.dates || [], details: r.details || [],
             });
         } else if (r.kind === 'MENTIONS') {
             const left = nodes[i];
@@ -380,7 +385,10 @@ export function formatHop(h, documents = []) {
     const cite = pages.length
         ? ` [Page ${pages.join(', ')}${src ? ` | ${src}` : ''}]`
         : (src ? ` [${src}]` : '');
-    const rel = h.inferred ? 'is mentioned together with' : `—${h.relation}→`;
+    const qualifiers = [...(h.details || []), ...(h.dates || [])].filter(Boolean).slice(0, 4);
+    const rel = h.inferred
+        ? 'is mentioned together with'
+        : `—${h.relation}${qualifiers.length ? ` (${qualifiers.join('; ')})` : ''}→`;
     const evidence = h.evidence ? ` — "${String(h.evidence).slice(0, 240)}"` : '';
     return `${h.from} ${rel} ${h.to}${cite}${evidence}`;
 }
@@ -449,8 +457,10 @@ export function createGraphTool(indexName, { documents = [], graphClient = graph
             name: 'query_graph',
             description:
                 'Query the knowledge graph (entities and relations extracted from the documents). ' +
+                'Relation labels are normalised: family links are PARENT_OF (parent → child), ADOPTED (adoptive parent → child), ' +
+                'BIOLOGICAL_PARENT_OF, STEP_PARENT_OF, SPOUSE_OF, SIBLING_OF, HALF_SIBLING_OF; use relation_types to see the others. ' +
                 'Operations: ' +
-                '"neighbors" (entity, optional relationType, hops 1-3): relations around an entity, including multi-hop chains; ' +
+                '"neighbors" (entity, optional relationType, hops 1-3): relations around an entity, including multi-hop chains (e.g. relationType PARENT_OF with hops 2 for parents, children and grandparents); ' +
                 '"path" (entity, target, hops up to 5): explicit relation chains between two entities; ' +
                 '"list_entities" (optional type, optional entity name filter): entities with the pages that mention them; ' +
                 '"entity_types" / "relation_types": what kinds of entities and relations exist. ' +
@@ -470,10 +480,42 @@ export function createGraphTool(indexName, { documents = [], graphClient = graph
 }
 
 /**
+ * Kinship of A to B computed from the parent edges, as sentences for the
+ * agent: by descent (legal and, when it differs, counting biological-only
+ * parents), otherwise through a spouse ("in-law"), shortest routes first.
+ * @returns {string|null}
+ */
+export function kinshipSentence(family, spouses, a, b) {
+    if (!family) return null;
+    const line = (l) => l.join(' → ');
+    const describe = (k, x, y) => `${x} is ${y}'s ${k.relation} (nearest common ancestor${k.commonAncestors.length > 1 ? 's' : ''}: ` +
+        `${k.commonAncestors.join(' and ')}; lines of descent: ${line(k.lineA)} and ${line(k.lineB)}).`;
+
+    const legal = describeKinship(family, a, b, { kinds: LEGAL_KINDS });
+    const full = describeKinship(family, a, b);
+    if (legal && full && full.relation !== legal.relation) {
+        return `Legally: ${describe(legal, a, b)} Counting biological parentage: ${describe(full, a, b)}`;
+    }
+    if (full) return describe(full, a, b);
+
+    const inLaw = [];
+    for (const s of spouses.get(a) || []) {
+        const k = describeKinship(family, s, b);
+        if (k) inLaw.push({ n: k.generations, text: `${a} is the spouse of ${s}, who is ${b}'s ${k.relation} (${line(k.lineA)} and ${line(k.lineB)}).` });
+    }
+    for (const s of spouses.get(b) || []) {
+        const k = describeKinship(family, a, s);
+        if (k) inLaw.push({ n: k.generations, text: `${a} is ${s}'s ${k.relation}, and ${s} is ${b}'s spouse (${line(k.lineA)} and ${line(k.lineB)}).` });
+    }
+    return inLaw.length ? inLaw.sort((x, y) => x.n - y.n).slice(0, 2).map((x) => x.text).join(' Also: ') : null;
+}
+
+/**
  * One call for relationship questions: link every entity in the question to
- * the graph, find connecting chains between each pair (explicit relations
- * first, then connections through shared passages), list each entity's
- * direct relations, and return the source passages for citation.
+ * the graph; for each pair compute their kinship (from parent edges) and find
+ * connecting chains (through people and organisations first, then any
+ * relation, then shared passages); list each entity's direct relations; and
+ * return the source passages for citation.
  */
 export function createExploreRelationshipTool(indexName, { documents = [], graphClient = graph } = {}) {
     return tool(
@@ -500,15 +542,38 @@ export function createExploreRelationshipTool(indexName, { documents = [], graph
             }
 
             // 2. Connections between every pair of linked entities.
+            let family = null;
+            const spouses = new Map();
+            if (linked.length > 1) {
+                const edges = (await graphClient.queryGraph(indexName, FAMILY_EDGES, { docIds })).records;
+                family = buildFamily(edges);
+                for (const e of edges.filter((x) => x.type === 'SPOUSE_OF')) {
+                    for (const [p, q] of [[e.from, e.to], [e.to, e.from]]) {
+                        if (!spouses.has(p)) spouses.set(p, []);
+                        spouses.get(p).push(q);
+                    }
+                }
+            }
             const connections = [];
             const evidenceChunks = [];
             for (let i = 0; i < linked.length; i++) {
                 for (let j = i + 1; j < linked.length; j++) {
                     const a = linked[i];
                     const b = linked[j];
+                    let kinship = null;
+                    for (const x of a.names) {
+                        for (const y of b.names) kinship = kinship || kinshipSentence(family, spouses, x, y);
+                    }
                     const params = { ...base, names: a.names, targets: b.names, limit: neo4j.int(3) };
-                    let paths = (await graphClient.queryGraph(indexName, GRAPH_OPERATIONS.path(maxHops), params)).records
-                        .map((r) => ({ hops: r.triples, inferred: false }));
+                    // Chains through people and organisations first; then any.
+                    const seen = new Set();
+                    let paths = [];
+                    for (const op of [GRAPH_OPERATIONS.peoplePath, GRAPH_OPERATIONS.path]) {
+                        for (const r of (await graphClient.queryGraph(indexName, op(maxHops), params)).records) {
+                            const sig = JSON.stringify(r.triples.map((h) => [h.from, h.relation, h.to]));
+                            if (!seen.has(sig) && paths.length < 3) { seen.add(sig); paths.push({ hops: r.triples, inferred: false }); }
+                        }
+                    }
                     if (paths.length === 0) {
                         paths = (await graphClient.queryGraph(indexName, GRAPH_OPERATIONS.coMentionPath(maxHops * 2), { ...params, limit: neo4j.int(2) })).records
                             .map((r) => ({ hops: pathToHops(r.nodes, r.rels), inferred: true }))
@@ -517,7 +582,8 @@ export function createExploreRelationshipTool(indexName, { documents = [], graph
                     for (const p of paths) for (const h of p.hops) evidenceChunks.push(...(h.chunkIds || []));
                     connections.push({
                         between: [a.mention, b.mention],
-                        found: paths.length > 0,
+                        found: paths.length > 0 || Boolean(kinship),
+                        ...(kinship ? { kinship } : {}),
                         paths: paths.map((p) => ({
                             hops: p.hops.length,
                             throughSharedPassages: p.hops.some((h) => h.inferred),
@@ -546,7 +612,10 @@ export function createExploreRelationshipTool(indexName, { documents = [], graph
 
             const anyConnection = connections.some((c) => c.found);
             const anyNeighbor = Object.values(neighbors).some((l) => l.length);
+            const kinship = connections.filter((c) => c.kinship).map((c) => c.kinship);
             return JSON.stringify({
+                // First, so the model does not miss it in a long result.
+                ...(kinship.length ? { familyRelationships: kinship } : {}),
                 linkedEntities: linked.map((l) => ({ mention: l.mention, matchedAs: l.names })),
                 unmatched,
                 connections,
@@ -554,19 +623,23 @@ export function createExploreRelationshipTool(indexName, { documents = [], graph
                 context: passages.length ? formatHits(passages) : '',
                 count: connections.filter((c) => c.found).length + passages.length,
                 note: (anyConnection || anyNeighbor)
-                    ? 'Graph relations are extracted automatically: confirm important hops in the passages (or with search_documents) and cite their pages. Links "mentioned together" only mean the entities share a passage.'
+                    ? 'Graph relations are extracted automatically: confirm important hops in the passages (or with search_documents) and cite their pages. ' +
+                      '"familyRelationships" are computed exactly from the parent links in the graph (nearest common ancestor, generations on each side). ' +
+                      'Use them as the relationship names, giving both the legal and the biological relationship when both are listed; check the parent links in the lines of descent against the text and cite them. ' +
+                      'Do not say two people are unrelated when a family relationship is listed. Links "mentioned together" only mean the entities share a passage.'
                     : 'No graph connections found. Search the documents for each pair of entities instead.',
             });
         },
         {
             name: 'explore_relationship',
             description:
-                'Use FIRST for relationship questions: how entities are connected, chains of ownership/control/dependency, ' +
+                'Use FIRST for relationship questions: how people or entities are related (family, ownership, control, employment, dependency), ' +
                 'who or what links X and Y, indirect effects, or everything related to an entity. ' +
                 'Pass every entity named in the question (2-5 for connections, 1 to explore one entity). ' +
-                'Returns: which graph entities each name matched (abbreviations and aliases resolve automatically), ' +
-                'multi-hop connecting chains between each pair with relation labels, evidence and page citations, ' +
-                'each entity\'s direct relations, and the source passages.',
+                'Returns: which graph entities each name matched (abbreviations, aliases and first names resolve automatically); ' +
+                'for each pair, their family relationship computed from parent links ("kinship": e.g. first cousin once removed, with the lines of descent) ' +
+                'and multi-hop connecting chains with relation labels, dates/details, evidence and page citations; ' +
+                'each entity\'s direct relations; and the source passages.',
             schema: z.object({
                 entities: z.array(z.string()).min(1).max(5).describe('Entity names from the question, e.g. ["Acme Corp", "Jane Smith", "the 2019 merger"]'),
                 relationType: z.string().optional().describe('Only follow this relation label (e.g. PARENT_OF)'),
