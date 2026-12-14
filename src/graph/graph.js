@@ -139,10 +139,40 @@ const SCHEMA = [
     'CREATE INDEX entity_index IF NOT EXISTS FOR (e:Entity) ON (e.indexName)',
     'CREATE INDEX chunk_document IF NOT EXISTS FOR (c:Chunk) ON (c.indexName, c.documentId)',
     'CREATE INDEX relation_document IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON (r.documentId)',
+    // Every relation is a RELATES_TO edge whose label is in `type`; family
+    // and relation-type filters read it on every edge without this index.
+    'CREATE INDEX relation_type IF NOT EXISTS FOR ()-[r:RELATES_TO]-() ON (r.type)',
+    // Case-insensitive exact entity lookup (nameKey = lower-case name).
+    'CREATE INDEX entity_name_key IF NOT EXISTS FOR (e:Entity) ON (e.indexName, e.nameKey)',
     // Fuzzy entity lookup by name or alias, used to link the entities in a
     // question to graph nodes (abbreviations, short names, typos).
     `CREATE FULLTEXT INDEX ${ENTITY_SEARCH_INDEX} IF NOT EXISTS FOR (e:Entity) ON EACH [e.name, e.aliasText]`,
 ];
+
+// Separates the document id from the alias in Entity.aliasSources entries
+// ("<documentId><SEP><alias>"); it never occurs in either.
+const ALIAS_SEP = '\u001f';
+
+// Recompute an entity's aliases from aliasSources (which document added
+// which alias), with lower-case keys for exact lookup and flat text for the
+// full-text index. Expects `e` and $sep in scope.
+const DERIVE_ALIASES = `
+    WITH e, reduce(acc = [], a IN [s IN coalesce(e.aliasSources, []) | split(s, $sep)[1]] |
+        CASE WHEN a IS NULL OR a = '' OR toLower(a) = toLower(e.name) OR a IN acc THEN acc ELSE acc + a END) AS aliases
+    SET e.aliases = aliases,
+        e.aliasKeys = [a IN aliases | toLower(a)],
+        e.aliasText = reduce(t = '', a IN aliases | t + ' ' + a)`;
+
+// Entities written before nameKey / aliasSources existed. Their aliases are
+// credited to every document that mentions the entity, so an alias goes away
+// once all of those documents are deleted or rebuilt.
+const MIGRATE_ENTITIES = `
+    MATCH (e:Entity) WHERE e.nameKey IS NULL
+    OPTIONAL MATCH (c:Chunk)-[:MENTIONS]->(e)
+    WITH e, collect(DISTINCT c.documentId) AS docs
+    SET e.nameKey = toLower(e.name),
+        e.aliasSources = reduce(acc = [], d IN docs | acc + [a IN coalesce(e.aliases, []) | d + $sep + a])
+    ${DERIVE_ALIASES}`;
 
 async function ensureGraphSchema() {
     for (const statement of SCHEMA) {
@@ -154,6 +184,11 @@ async function ensureGraphSchema() {
             // falls back to substring matching.
             logger.warn(`Neo4j schema statement failed (${statement.slice(0, 60)}...):`, err.message);
         }
+    }
+    try {
+        await run(MIGRATE_ENTITIES, { sep: ALIAS_SEP });
+    } catch (err) {
+        logger.warn('Neo4j entity migration failed:', err.message);
     }
 }
 
@@ -184,7 +219,11 @@ export async function batchUpsertChunks(tenantKey, documentId, chunks) {
     );
 }
 
-/** Remove one document's chunks, relations and node, then orphaned entities. */
+/**
+ * Remove one document's chunks, relations and node, the aliases and
+ * description it gave to entities that other documents still use, then
+ * orphaned entities.
+ */
 export async function clearGraphDocument(tenantKey, documentId) {
     if (!driver) return;
     const params = { tenantKey, documentId };
@@ -192,6 +231,16 @@ export async function clearGraphDocument(tenantKey, documentId) {
         `MATCH (:Entity {indexName: $tenantKey})-[r:RELATES_TO {documentId: $documentId}]->()
          DELETE r`,
         params
+    );
+    // Before its chunks go: they lead to every entity the document touched.
+    await run(
+        `MATCH (:Chunk {indexName: $tenantKey, documentId: $documentId})-[:MENTIONS]->(e:Entity)
+         WITH DISTINCT e
+         SET e.aliasSources = [s IN coalesce(e.aliasSources, []) WHERE NOT s STARTS WITH $prefix],
+             e.description = CASE WHEN e.descriptionDoc = $documentId THEN null ELSE e.description END,
+             e.descriptionDoc = CASE WHEN e.descriptionDoc = $documentId THEN null ELSE e.descriptionDoc END
+         ${DERIVE_ALIASES}`,
+        { ...params, prefix: `${documentId}${ALIAS_SEP}`, sep: ALIAS_SEP }
     );
     await run(`MATCH (c:Chunk {indexName: $tenantKey, documentId: $documentId}) DETACH DELETE c`, params);
     await run(`MATCH (d:Document {indexName: $tenantKey, documentId: $documentId}) DETACH DELETE d`, params);
@@ -219,20 +268,25 @@ function mergeEntityRows(entities) {
     return [...byKey.values()];
 }
 
-// Merge alias lists without duplicates (no APOC needed) and keep a flat
-// aliasText for the full-text index.
+// Each alias is recorded with the document that added it (aliasSources), so
+// deleting or rebuilding that document removes exactly its aliases. No APOC
+// needed.
 const ENTITY_UPSERT = `
     UNWIND $rows AS row
     MERGE (e:Entity {indexName: $tenantKey, name: row.name, type: row.type})
-    SET e.description = COALESCE(NULLIF(row.description, ''), e.description)
-    SET e.aliases = reduce(acc = [], a IN coalesce(e.aliases, []) + coalesce(row.aliases, []) |
-        CASE WHEN a IN acc OR a = e.name THEN acc ELSE acc + a END)
-    SET e.aliasText = reduce(t = '', a IN e.aliases | t + ' ' + a)`;
+    SET e.nameKey = toLower(row.name),
+        e.descriptionDoc = CASE WHEN coalesce(row.description, '') <> '' THEN $documentId ELSE e.descriptionDoc END,
+        e.description = CASE WHEN coalesce(row.description, '') <> '' THEN row.description ELSE e.description END,
+        e.aliasSources = reduce(acc = [], s IN coalesce(e.aliasSources, []) +
+                [a IN coalesce(row.aliases, []) WHERE $documentId IS NOT NULL | $documentId + $sep + a] |
+            CASE WHEN s IN acc THEN acc ELSE acc + s END)
+    ${DERIVE_ALIASES}`;
 
-export async function batchUpsertEntities(tenantKey, entities) {
+/** @param {string} documentId the document the entities' aliases and descriptions come from */
+export async function batchUpsertEntities(tenantKey, entities, documentId = null) {
     if (!driver) return;
     const rows = mergeEntityRows(entities);
-    if (rows.length) await run(ENTITY_UPSERT, { tenantKey, rows });
+    if (rows.length) await run(ENTITY_UPSERT, { tenantKey, rows, documentId, sep: ALIAS_SEP });
 }
 
 export async function batchLinkChunkEntities(tenantKey, links) {
@@ -285,7 +339,7 @@ export async function batchUpsertRelations(tenantKey, relations, documentId) {
         { name: r.from, type: r.fromType },
         { name: r.to, type: r.toType },
     ]));
-    await run(ENTITY_UPSERT, { tenantKey, rows: endpoints });
+    await run(ENTITY_UPSERT, { tenantKey, rows: endpoints, documentId, sep: ALIAS_SEP });
     await run(
         `UNWIND $rows AS row
          MATCH (a:Entity {indexName: $tenantKey, name: row.from, type: row.fromType})
@@ -398,6 +452,12 @@ export async function findSharedEntities(tenantKey, documentIds = null) {
 
 const LUCENE_SPECIAL = /[+\-&|!(){}\[\]^"~*?:\\/]/g;
 
+/** Lucene phrase query for a mention ('' when nothing searchable is left). */
+export function entityPhraseQuery(mention) {
+    const terms = String(mention || '').replace(LUCENE_SPECIAL, ' ').split(/\s+/).filter(Boolean).slice(0, 8);
+    return terms.length ? `"${terms.join(' ')}"` : '';
+}
+
 /** Lucene query for fuzzy entity lookup: exact phrase boosted, then fuzzy terms. */
 export function entitySearchQuery(mention) {
     const terms = String(mention || '').replace(LUCENE_SPECIAL, ' ').split(/\s+/).filter(Boolean).slice(0, 8);
@@ -424,19 +484,40 @@ export async function linkEntities(tenantKey, mention, { documentIds = null, lim
 
     // Exact and fuzzy lookups run at once: the exact one rarely fills the
     // limit on its own, so running them in sequence cost a round trip.
+    // Exact match: the name through the (indexName, nameKey) index, an alias
+    // through the full-text index, confirmed exactly against aliasKeys.
+    const key = m.toLowerCase();
+    const phrase = entityPhraseQuery(m);
+    const aliasBranch = phrase
+        ? `UNION
+             CALL db.index.fulltext.queryNodes('${ENTITY_SEARCH_INDEX}', $phrase) YIELD node AS e
+             WITH e WHERE e.indexName = $indexName AND $key IN coalesce(e.aliasKeys, [])
+             RETURN e`
+        : '';
     const exactQuery = queryGraph(tenantKey,
-        `MATCH (e:Entity {indexName: $indexName})
-         WHERE (toLower(e.name) = toLower($m) OR any(a IN coalesce(e.aliases, []) WHERE toLower(a) = toLower($m)))
-           AND ${inScope}
+        `CALL {
+             MATCH (e:Entity {indexName: $indexName, nameKey: $key}) RETURN e
+             ${aliasBranch}
+         }
+         WITH e WHERE ${inScope}
          RETURN e.name AS name, e.type AS type, 100.0 AS score
          LIMIT $limit`,
-        params);
-    const fuzzyQuery = queryGraph(tenantKey,
+        { ...params, key, phrase })
+        // Full-text index missing: scan the user's entities.
+        .catch(() => queryGraph(tenantKey,
+            `MATCH (e:Entity {indexName: $indexName})
+             WHERE (toLower(e.name) = toLower($m) OR any(a IN coalesce(e.aliases, []) WHERE toLower(a) = toLower($m)))
+               AND ${inScope}
+             RETURN e.name AS name, e.type AS type, 100.0 AS score
+             LIMIT $limit`,
+            params));
+    const fuzzyText = entitySearchQuery(m);
+    const fuzzyQuery = !fuzzyText ? Promise.resolve({ records: [] }) : queryGraph(tenantKey,
         `CALL db.index.fulltext.queryNodes('${ENTITY_SEARCH_INDEX}', $q) YIELD node AS e, score
          WHERE e.indexName = $indexName AND ${inScope}
          RETURN e.name AS name, e.type AS type, score
          LIMIT $limit`,
-        { ...params, q: entitySearchQuery(m) })
+        { ...params, q: fuzzyText })
         // Full-text index missing: substring match.
         .catch(() => queryGraph(tenantKey,
             `MATCH (e:Entity {indexName: $indexName})

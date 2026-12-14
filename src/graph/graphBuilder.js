@@ -342,7 +342,7 @@ export async function buildKnowledgeGraph({ tenantKey, documentId, chunks, total
     // ---- 3. Write -----------------------------------------------------------
     await g.upsertDocument(tenantKey, documentId, totalPages || 0);
     await g.batchUpsertChunks(tenantKey, documentId, graphChunks);
-    await g.batchUpsertEntities(tenantKey, allEntities);
+    await g.batchUpsertEntities(tenantKey, allEntities, documentId);
     await g.batchLinkChunkEntities(tenantKey, chunkEntityLinks);
     await g.batchUpsertRelations(tenantKey, relations, documentId);
 

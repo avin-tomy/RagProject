@@ -196,6 +196,9 @@ test('the pipeline turns messy model output into one clean family graph', async 
     // The old graph is cleared only after extraction, right before writing.
     assert.deepEqual(g.calls, ['clearGraphDocument', 'upsertDocument', 'batchUpsertChunks', 'batchUpsertEntities', 'batchLinkChunkEntities', 'batchUpsertRelations']);
 
+    // Aliases and descriptions are credited to this document, so deleting or
+    // rebuilding it removes exactly what it added.
+    assert.equal(g.writes.batchUpsertEntities[2], 'doc');
     const entities = new Set(g.writes.batchUpsertEntities[1].map((e) => `${e.name}|${e.type}`));
     assert.deepEqual([...entities].sort(), ['Ashcombe Holdings|Organization', 'Charles Ashcombe|Person', 'Marcus Ashcombe|Person']);
 
