@@ -56,7 +56,8 @@ test('the agent calls search_documents and answers from its context', async (t) 
 
     assert.equal(answer, 'The event loop handles async callbacks [Page 1].');
     assert.equal(calls.length, 2);
-    assert.deepEqual(vectorStore.calls.map((c) => c.query), ['event loop']);
+    // The question itself is searched before the first model call.
+    assert.deepEqual(vectorStore.calls.map((c) => c.query), ['What is the event loop?', 'event loop']);
     assert.equal(session.chatHistory[1].content, answer);
 });
 
@@ -72,7 +73,7 @@ test('the agent can search several times before answering', async (t) => {
 
     await session.ask('Compare streams and buffers');
 
-    assert.equal(vectorStore.calls.length, 3);
+    assert.equal(vectorStore.calls.length, 4); // the question, then the agent's three searches
 });
 
 test('small talk is answered without searching', async (t) => {
@@ -98,7 +99,7 @@ test('the agent stops after maxAgentSteps and still answers', async (t) => {
     const session = createChatSession({ vectorStore, model, maxAgentSteps: 2 });
 
     assert.equal(await session.ask('Question'), 'Final answer [Page 1].');
-    assert.equal(vectorStore.calls.length, 2);
+    assert.equal(vectorStore.calls.length, 3); // the question, then q1 and q2
 });
 
 test('an answer that rests on no evidence becomes the fallback', async (t) => {

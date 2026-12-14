@@ -98,8 +98,19 @@ function hitLabel(hit) {
     return `[Page ${range} | ${hit.source}]`;
 }
 
-function formatHits(hits) {
-    return hits.map((h) => `${hitLabel(h)}\n${h.text}`).join('\n\n---\n\n');
+/**
+ * Passages as labelled text. With `shown` (the ids already returned while
+ * answering this question), a repeated passage becomes a one-line reference:
+ * its text is already in the conversation.
+ */
+function formatHits(hits, shown = null) {
+    return hits.map((h) => {
+        if (shown && h.id != null) {
+            if (shown.has(h.id)) return `${hitLabel(h)}\n(same passage as in an earlier tool result above)`;
+            shown.add(h.id);
+        }
+        return `${hitLabel(h)}\n${h.text}`;
+    }).join('\n\n---\n\n');
 }
 
 async function searchVectors(vectorStore, query, k, filter) {
@@ -148,6 +159,7 @@ export function createSearchTool(vectorStore, {
     documentFilter = null,
     documents = [],
     chunkStore = null,
+    shown = null,
 } = {}) {
     const docNames = (documents || []).map((d) => d.name).join(', ') || 'none';
     return tool(
@@ -165,21 +177,20 @@ export function createSearchTool(vectorStore, {
             if (scope.label) logger.debug(`Searching in document: "${scope.label}"`);
             logger.debug(`Searching the index for: "${q}" (top ${k})...` + (scope.filter ? ` [filter: ${JSON.stringify(scope.filter)}]` : ''));
 
-            const results = await searchVectors(vectorStore, q, k, scope.filter);
+            // Hybrid retrieval: exact-term keyword matches complement dense
+            // similarity (identifiers, ratios, amounts, clause numbers). Both
+            // run at once; the keyword side is local and never fails the search.
+            const [results, keywordHits] = await Promise.all([
+                searchVectors(vectorStore, q, k, scope.filter),
+                chunkStore
+                    ? Promise.resolve()
+                        .then(() => chunkStore.keywordSearch({ query: q, k, documentIds: scope.documentIds }))
+                        .catch((err) => { logger.warn('Keyword search failed:', err.message); return []; })
+                    : [],
+            ]);
             const denseHits = results
                 .filter(([, score]) => score >= scoreThreshold)
                 .map(([doc, score]) => vectorDocToHit(doc, score, documents));
-
-            // Hybrid retrieval: exact-term keyword matches complement dense
-            // similarity (identifiers, ratios, amounts, clause numbers).
-            let keywordHits = [];
-            if (chunkStore) {
-                try {
-                    keywordHits = await chunkStore.keywordSearch({ query: q, k, documentIds: scope.documentIds });
-                } catch (err) {
-                    logger.warn('Keyword search failed:', err.message);
-                }
-            }
             const hits = keywordHits.length
                 ? reciprocalRankFusion([denseHits, keywordHits], { limit: k })
                 : denseHits;
@@ -199,7 +210,7 @@ export function createSearchTool(vectorStore, {
                 return JSON.stringify({ query: q, context: '', pages: [], scoreRange, count: 0 });
             }
 
-            return JSON.stringify({ query: q, context: formatHits(hits), pages, scoreRange, count: hits.length });
+            return JSON.stringify({ query: q, context: formatHits(hits, shown), pages, scoreRange, count: hits.length });
         },
         {
             name: 'search_documents',
@@ -244,7 +255,7 @@ export function createDocumentListTool(documents = []) {
     );
 }
 
-export function createPageContentTool(vectorStore, { documentFilter = null, documents = [], chunkStore = null } = {}) {
+export function createPageContentTool(vectorStore, { documentFilter = null, documents = [], chunkStore = null, shown = null } = {}) {
     const docNames = (documents || []).map((d) => d.name).join(', ');
     return tool(
         async ({ page, topK, document }) => {
@@ -262,7 +273,7 @@ export function createPageContentTool(vectorStore, { documentFilter = null, docu
             }
             const sources = [...new Set(hits.map((h) => h.source))];
             const pages = [...new Set(hits.map((h) => pageRange({ metadata: h })).filter(Boolean))];
-            return JSON.stringify({ page, content: formatHits(hits), pages, sources, chunks: hits.length });
+            return JSON.stringify({ page, content: formatHits(hits, shown), pages, sources, chunks: hits.length });
         },
         {
             name: 'get_page_content',
@@ -292,7 +303,7 @@ export function findTableLines(text) {
     });
 }
 
-export function createExtractTablesTool(vectorStore, { documentFilter = null, documents = [], chunkStore = null } = {}) {
+export function createExtractTablesTool(vectorStore, { documentFilter = null, documents = [], chunkStore = null, shown = null } = {}) {
     return tool(
         async ({ page, document }) => {
             const scope = scopeFor(document, { documents, documentFilter });
@@ -302,18 +313,20 @@ export function createExtractTablesTool(vectorStore, { documentFilter = null, do
             logger.debug(`Extracting tables from page ${page}...`);
             const hits = await loadPageHits({ page, scope, vectorStore, chunkStore, documents });
             if (hits.length === 0) {
-                return JSON.stringify({ page, content: '', tableLines: [], hasTables: false, message: 'No content found for this page.' });
+                return JSON.stringify({ page, content: '', tableLineCount: 0, hasTables: false, message: 'No content found for this page.' });
             }
-            const content = formatHits(hits);
-            const tableLines = findTableLines(hits.map((h) => h.text).join('\n'));
+            // The table rows are part of `content`; returning them separately
+            // as well doubled the tokens of every table page.
+            const tableLineCount = findTableLines(hits.map((h) => h.text).join('\n')).length;
+            const content = formatHits(hits, shown);
             return JSON.stringify({
                 page,
                 content,
-                tableLines,
-                hasTables: tableLines.length > 0,
-                message: tableLines.length > 0
-                    ? `Found ${tableLines.length} table-like lines on page ${page}. Columns are separated by " | ". ` +
-                      'Read the full content to map each value to its row and column header.'
+                tableLineCount,
+                hasTables: tableLineCount > 0,
+                message: tableLineCount > 0
+                    ? `Found ${tableLineCount} table-like lines on page ${page}. Columns are separated by " | ". ` +
+                      'Read the content to map each value to its row and column header.'
                     : 'No table-like structures detected on this page; the full page content is included.',
             });
         },
@@ -398,6 +411,7 @@ async function chunkPassages(graphClient, indexName, chunkIds, documents, limit)
     if (!ids.length) return [];
     const rows = await graphClient.getChunksByIds(indexName, ids);
     return rows.map((c) => ({
+        id: c.id,
         source: sourceName({ documentId: c.documentId }, documents),
         page: c.page,
         pageEnd: c.pageEnd ?? undefined,
@@ -425,13 +439,18 @@ export function createGraphTool(indexName, { documents = [], graphClient = graph
             let cypher;
             if (operation === 'neighbors' || operation === 'path') {
                 if (!params.entity) return JSON.stringify({ error: `"entity" is required for ${operation}` });
-                params.names = (await graphClient.linkEntities(indexName, params.entity, { documentIds: docIds })).map((e) => e.name);
+                if (operation === 'path' && !params.target) return JSON.stringify({ error: '"entity" and "target" are required for path' });
+                const link = (m) => graphClient.linkEntities(indexName, m, { documentIds: docIds }).then((r) => r.map((e) => e.name));
+                const [names, targets] = await Promise.all([
+                    link(params.entity),
+                    operation === 'path' ? link(params.target) : null,
+                ]);
+                params.names = names;
+                if (operation === 'path') params.targets = targets;
                 if (!params.names.length) {
                     return JSON.stringify({ operation, records: [], count: 0, message: `No entity matching "${params.entity}" in the knowledge graph. Try another name, or use search_documents.` });
                 }
                 if (operation === 'path') {
-                    if (!params.target) return JSON.stringify({ error: '"entity" and "target" are required for path' });
-                    params.targets = (await graphClient.linkEntities(indexName, params.target, { documentIds: docIds })).map((e) => e.name);
                     if (!params.targets.length) {
                         return JSON.stringify({ operation, records: [], count: 0, message: `No entity matching "${params.target}" in the knowledge graph.` });
                     }
@@ -517,7 +536,7 @@ export function kinshipSentence(family, spouses, a, b) {
  * relation, then shared passages); list each entity's direct relations; and
  * return the source passages for citation.
  */
-export function createExploreRelationshipTool(indexName, { documents = [], graphClient = graph } = {}) {
+export function createExploreRelationshipTool(indexName, { documents = [], graphClient = graph, shown = null } = {}) {
     return tool(
         async ({ entities, relationType, hops }) => {
             if (!graphClient.getDriver()) {
@@ -532,80 +551,96 @@ export function createExploreRelationshipTool(indexName, { documents = [], graph
             const base = { docIds, relationType: relType };
             logger.debug('Exploring relationships between:', mentions.join(' | '));
 
+            // Independent graph queries run concurrently: one after another,
+            // five entities took ~45 sequential database round trips.
+
             // 1. Entity linking.
+            const matches = await Promise.all(mentions.map((m) => graphClient.linkEntities(indexName, m, { documentIds: docIds, limit: 2 })));
             const linked = [];
             const unmatched = [];
-            for (const m of mentions) {
-                const matches = await graphClient.linkEntities(indexName, m, { documentIds: docIds, limit: 2 });
-                if (matches.length) linked.push({ mention: m, names: matches.map((x) => x.name) });
+            mentions.forEach((m, i) => {
+                if (matches[i].length) linked.push({ mention: m, names: matches[i].map((x) => x.name) });
                 else unmatched.push(m);
+            });
+
+            const pairs = [];
+            for (let i = 0; i < linked.length; i++) {
+                for (let j = i + 1; j < linked.length; j++) pairs.push([linked[i], linked[j]]);
             }
 
-            // 2. Connections between every pair of linked entities.
+            // Chains between two entities: through people and organisations
+            // first, then any relation, then (if none) shared passages.
+            async function pairPaths(a, b) {
+                const params = { ...base, names: a.names, targets: b.names, limit: neo4j.int(3) };
+                const explicit = await Promise.all([GRAPH_OPERATIONS.peoplePath, GRAPH_OPERATIONS.path]
+                    .map((op) => graphClient.queryGraph(indexName, op(maxHops), params)));
+                const seen = new Set();
+                const paths = [];
+                for (const r of explicit.flatMap((res) => res.records)) {
+                    const sig = JSON.stringify(r.triples.map((h) => [h.from, h.relation, h.to]));
+                    if (!seen.has(sig) && paths.length < 3) { seen.add(sig); paths.push({ hops: r.triples, inferred: false }); }
+                }
+                if (paths.length) return paths;
+                return (await graphClient.queryGraph(indexName, GRAPH_OPERATIONS.coMentionPath(maxHops * 2), { ...params, limit: neo4j.int(2) })).records
+                    .map((r) => ({ hops: pathToHops(r.nodes, r.rels), inferred: true }))
+                    .filter((p) => p.hops.length);
+            }
+
+            // 2 and 3: pair connections, family edges (for kinship) and each
+            // entity's direct relations (two levels when only one entity was
+            // asked about), all at once.
+            const depth = linked.length === 1 ? 2 : 1;
+            const [pathsByPair, familyEdges, neighborResults] = await Promise.all([
+                Promise.all(pairs.map(([a, b]) => pairPaths(a, b))),
+                linked.length > 1
+                    ? graphClient.queryGraph(indexName, FAMILY_EDGES, { docIds }).then((r) => r.records)
+                    : null,
+                Promise.all(linked.map((l) => graphClient.queryGraph(indexName, GRAPH_OPERATIONS.neighbors(depth),
+                    { ...base, names: l.names, limit: neo4j.int(linked.length === 1 ? 30 : 12) }))),
+            ]);
+
             let family = null;
             const spouses = new Map();
-            if (linked.length > 1) {
-                const edges = (await graphClient.queryGraph(indexName, FAMILY_EDGES, { docIds })).records;
-                family = buildFamily(edges);
-                for (const e of edges.filter((x) => x.type === 'SPOUSE_OF')) {
+            if (familyEdges) {
+                family = buildFamily(familyEdges);
+                for (const e of familyEdges.filter((x) => x.type === 'SPOUSE_OF')) {
                     for (const [p, q] of [[e.from, e.to], [e.to, e.from]]) {
                         if (!spouses.has(p)) spouses.set(p, []);
                         spouses.get(p).push(q);
                     }
                 }
             }
+
             const connections = [];
             const evidenceChunks = [];
-            for (let i = 0; i < linked.length; i++) {
-                for (let j = i + 1; j < linked.length; j++) {
-                    const a = linked[i];
-                    const b = linked[j];
-                    let kinship = null;
-                    for (const x of a.names) {
-                        for (const y of b.names) kinship = kinship || kinshipSentence(family, spouses, x, y);
-                    }
-                    const params = { ...base, names: a.names, targets: b.names, limit: neo4j.int(3) };
-                    // Chains through people and organisations first; then any.
-                    const seen = new Set();
-                    let paths = [];
-                    for (const op of [GRAPH_OPERATIONS.peoplePath, GRAPH_OPERATIONS.path]) {
-                        for (const r of (await graphClient.queryGraph(indexName, op(maxHops), params)).records) {
-                            const sig = JSON.stringify(r.triples.map((h) => [h.from, h.relation, h.to]));
-                            if (!seen.has(sig) && paths.length < 3) { seen.add(sig); paths.push({ hops: r.triples, inferred: false }); }
-                        }
-                    }
-                    if (paths.length === 0) {
-                        paths = (await graphClient.queryGraph(indexName, GRAPH_OPERATIONS.coMentionPath(maxHops * 2), { ...params, limit: neo4j.int(2) })).records
-                            .map((r) => ({ hops: pathToHops(r.nodes, r.rels), inferred: true }))
-                            .filter((p) => p.hops.length);
-                    }
-                    for (const p of paths) for (const h of p.hops) evidenceChunks.push(...(h.chunkIds || []));
-                    connections.push({
-                        between: [a.mention, b.mention],
-                        found: paths.length > 0 || Boolean(kinship),
-                        ...(kinship ? { kinship } : {}),
-                        paths: paths.map((p) => ({
-                            hops: p.hops.length,
-                            throughSharedPassages: p.hops.some((h) => h.inferred),
-                            chain: p.hops.map((h) => formatHop(h, documents)),
-                        })),
-                    });
+            pairs.forEach(([a, b], idx) => {
+                const paths = pathsByPair[idx];
+                let kinship = null;
+                for (const x of a.names) {
+                    for (const y of b.names) kinship = kinship || kinshipSentence(family, spouses, x, y);
                 }
-            }
+                for (const p of paths) for (const h of p.hops) evidenceChunks.push(...(h.chunkIds || []));
+                connections.push({
+                    between: [a.mention, b.mention],
+                    found: paths.length > 0 || Boolean(kinship),
+                    ...(kinship ? { kinship } : {}),
+                    paths: paths.map((p) => ({
+                        hops: p.hops.length,
+                        throughSharedPassages: p.hops.some((h) => h.inferred),
+                        chain: p.hops.map((h) => formatHop(h, documents)),
+                    })),
+                });
+            });
 
-            // 3. Direct relations of each entity (two levels when only one entity was asked about).
             const neighbors = {};
-            for (const l of linked) {
-                const depth = linked.length === 1 ? 2 : 1;
-                const res = await graphClient.queryGraph(indexName, GRAPH_OPERATIONS.neighbors(depth),
-                    { ...base, names: l.names, limit: neo4j.int(linked.length === 1 ? 30 : 12) });
+            linked.forEach((l, idx) => {
                 const lines = [];
-                for (const r of res.records) {
+                for (const r of neighborResults[idx].records) {
                     lines.push(r.triples.map((h) => formatHop(h, documents)).join('\n    then '));
                     for (const h of r.triples) evidenceChunks.push(...(h.chunkIds || []).slice(0, 1));
                 }
                 neighbors[l.mention] = lines;
-            }
+            });
 
             // 4. Source passages for the hops (path evidence first).
             const passages = await chunkPassages(graphClient, indexName, evidenceChunks, documents, 8);
@@ -620,7 +655,7 @@ export function createExploreRelationshipTool(indexName, { documents = [], graph
                 unmatched,
                 connections,
                 directRelations: neighbors,
-                context: passages.length ? formatHits(passages) : '',
+                context: passages.length ? formatHits(passages, shown) : '',
                 count: connections.filter((c) => c.found).length + passages.length,
                 note: (anyConnection || anyNeighbor)
                     ? 'Graph relations are extracted automatically: confirm important hops in the passages (or with search_documents) and cite their pages. ' +
@@ -654,8 +689,10 @@ export function createCompareDocumentsTool(indexName, { documents = [], graphCli
         async () => {
             if (!graphClient.getDriver()) return JSON.stringify({ error: 'Graph not configured' });
             const docIds = graphDocIds(documents);
-            const docs = await graphClient.listDocuments(indexName, docIds);
-            const shared = await graphClient.findSharedEntities(indexName, docIds);
+            const [docs, shared] = await Promise.all([
+                graphClient.listDocuments(indexName, docIds),
+                graphClient.findSharedEntities(indexName, docIds),
+            ]);
             const nameFor = (id) => (documents || []).find((d) => String(d.documentId) === String(id))?.name ?? id;
             const lines = [];
             lines.push(`Documents in the knowledge graph (${docs.length}):`);
@@ -687,7 +724,7 @@ export function createCompareDocumentsTool(indexName, { documents = [], graphCli
     );
 }
 
-export function createRelatedEntitiesTool(indexName, { documents = [], graphClient = graph } = {}) {
+export function createRelatedEntitiesTool(indexName, { documents = [], graphClient = graph, shown = null } = {}) {
     return tool(
         async ({ entity, relationType }) => {
             if (!graphClient.getDriver()) {
@@ -704,9 +741,12 @@ export function createRelatedEntitiesTool(indexName, { documents = [], graphClie
             }
             const params = { names, relationType: normalizeRelationType(relationType), docIds };
             logger.debug('Querying related entities for:', names.join(', '));
-            const relRes = await graphClient.queryGraph(indexName, RELATED_RELATIONS, params);
-            const chunkRes = await graphClient.queryGraph(indexName, ENTITY_PASSAGES, params);
+            const [relRes, chunkRes] = await Promise.all([
+                graphClient.queryGraph(indexName, RELATED_RELATIONS, params),
+                graphClient.queryGraph(indexName, ENTITY_PASSAGES, params),
+            ]);
             const chunks = (chunkRes.records || []).map((c) => ({
+                id: c.id,
                 source: sourceName({ documentId: c.documentId }, documents),
                 page: c.page,
                 pageEnd: c.pageEnd ?? undefined,
@@ -717,7 +757,7 @@ export function createRelatedEntitiesTool(indexName, { documents = [], graphClie
                 entity: name,
                 matchedAs: names,
                 relations: hops.map((h) => formatHop(h, documents)),
-                context: chunks.length ? formatHits(chunks) : '',
+                context: chunks.length ? formatHits(chunks, shown) : '',
                 count: hops.length + chunks.length,
             });
         },

@@ -89,7 +89,7 @@ export const ENTITY_PASSAGES = `
     MATCH (c:Chunk {indexName:$indexName})-[:MENTIONS]->(e:Entity {indexName:$indexName})
     WHERE e.name IN $names
       AND ($docIds IS NULL OR c.documentId IN $docIds)
-    RETURN DISTINCT c.documentId AS documentId, c.page AS page, c.pageEnd AS pageEnd, c.text AS text, c.index AS idx
+    RETURN DISTINCT c.id AS id, c.documentId AS documentId, c.page AS page, c.pageEnd AS pageEnd, c.text AS text, c.index AS idx
     ORDER BY documentId, idx
     LIMIT 12`;
 

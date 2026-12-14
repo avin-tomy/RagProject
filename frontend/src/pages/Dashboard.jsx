@@ -52,12 +52,13 @@ export default function Dashboard() {
 
   useEffect(() => { loadPdfs(); }, [loadPdfs]);
 
-  // Poll while anything is in progress: faster while indexing, slower while queued.
+  // Poll while anything is in progress: faster while vectors are indexed
+  // (seconds), slower while queued or while a graph builds (many minutes).
   useEffect(() => {
     const busy = pdfs.some((p) => ['indexing', 'uploading', 'queued'].includes(p.status) || p.graphQueued);
     if (!busy) return undefined;
-    const active = pdfs.some((p) => p.status === 'indexing');
-    const t = setInterval(loadPdfs, active ? 1500 : 4000);
+    const active = pdfs.some((p) => p.status === 'indexing' && p.phase !== 'graph');
+    const t = setInterval(loadPdfs, active ? 1500 : 5000);
     return () => clearInterval(t);
   }, [pdfs, loadPdfs]);
 

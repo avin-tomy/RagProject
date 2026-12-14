@@ -30,11 +30,9 @@ const hit = (text, page = 1) => [{ id: `doc-${page}`, pageContent: text, metadat
 
 test('a failing tool does not abort the answer; the error goes back to the model', async (t) => {
     silenceConsole(t);
-    let n = 0;
     const vectorStore = {
-        async similaritySearchWithScore() {
-            n++;
-            if (n === 1) throw Object.assign(new Error('Invalid filter'), { status: 400 });
+        async similaritySearchWithScore(query) {
+            if (query === 'rate') throw Object.assign(new Error('Invalid filter'), { status: 400 });
             return [hit('Rates are 8.5% [fact].', 2)];
         },
     };
@@ -47,7 +45,7 @@ test('a failing tool does not abort the answer; the error goes back to the model
 
     await session.ask('What is the interest rate?');
 
-    const firstToolResult = calls[1].find((m) => m instanceof ToolMessage);
+    const firstToolResult = calls[1].find((m) => m instanceof ToolMessage && m.tool_call_id === 'a');
     assert.match(String(firstToolResult.content), /search_documents failed: .*Invalid filter/);
     assert.equal(session.chatHistory.at(-1).content, 'The rate is 8.5% [Page 2].');
 });
@@ -61,7 +59,7 @@ test('an unknown tool name is reported to the model instead of crashing', async 
     ]);
     const session = createChatSession({ vectorStore, model });
     await session.ask('Question about x');
-    const toolResult = JSON.parse(String(calls[1].find((m) => m instanceof ToolMessage).content));
+    const toolResult = JSON.parse(String(calls[1].find((m) => m instanceof ToolMessage && m.tool_call_id === 'a').content));
     assert.match(toolResult.error, /Unknown tool "nonexistent_tool"/);
     assert.equal(session.chatHistory.at(-1).content, 'Answer [Page 1].');
 });
@@ -139,7 +137,9 @@ test('loadHistory keeps only the most recent messages', () => {
 
 test('models that reject tool_choice "required" fall back to automatic tool choice', async (t) => {
     silenceConsole(t);
-    const vectorStore = { async similaritySearchWithScore() { return [hit('RHFL is a housing finance company.', 2)]; } };
+    // Nothing found for the question as asked, so the first step is not
+    // given prefetched evidence and would force a tool call.
+    const vectorStore = { async similaritySearchWithScore(query) { return query === 'RHFL' ? [hit('RHFL is a housing finance company.', 2)] : []; } };
     const responses = [
         // Without forced tools the model first tries to answer from memory...
         { content: 'RHFL is a bank.' },

@@ -12,6 +12,7 @@ import {
     getSharedIndexName,
     INDEX_CONCURRENCY,
     INDEX_CONCURRENCY_PER_USER,
+    GRAPH_JOB_CONCURRENCY,
     CHUNK_CACHE_MAX_USERS,
     CHUNK_CACHE_MAX_MB,
     CHUNK_CACHE_TTL_MINUTES,
@@ -66,6 +67,13 @@ const queue = createJobQueue({
     concurrency: INDEX_CONCURRENCY,
     perUserConcurrency: INDEX_CONCURRENCY_PER_USER,
 });
+// Graph builds take many minutes; in their own queue they never delay the
+// indexing that makes a newly uploaded PDF searchable. (Their model calls
+// share one server-wide limit, GRAPH_CONCURRENCY.)
+const graphQueue = createJobQueue({
+    concurrency: GRAPH_JOB_CONCURRENCY,
+    perUserConcurrency: 1,
+});
 
 const chunkCache = createChunkCache({
     maxUsers: CHUNK_CACHE_MAX_USERS,
@@ -83,6 +91,7 @@ const chunkCache = createChunkCache({
 
 const jobs = createPdfJobs({
     queue,
+    graphQueue,
     sharedIndexName: SHARED_INDEX_NAME,
     onDocumentsChanged: (userId) => chunkCache.invalidate(userId),
 });
@@ -145,6 +154,7 @@ app.get('/api/health', (_req, res) => res.json({
     ok: true,
     graphConnected: Boolean(graph.getDriver()),
     queue: queue.stats(),
+    graphQueue: graphQueue.stats(),
     chunkCache: chunkCache.stats(),
 }));
 

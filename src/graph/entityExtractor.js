@@ -30,7 +30,12 @@ export async function extractEntitiesBatch(prompt, model, { maxAttempts = 5 } = 
                 try {
                     return JSON.parse(jsonText.replace(/,\s*([}\]])/g, '$1'));
                 } catch {
-                    throw Object.assign(new Error('Invalid JSON from extraction model'), { retryable: true });
+                    // Not retried: the same prompt at temperature 0 mostly
+                    // fails the same way (often a reply cut off at the output
+                    // limit), and each attempt is a slow reasoning call. The
+                    // graph builder retries with fewer, then half passages,
+                    // which shortens the reply.
+                    throw Object.assign(new Error('Invalid JSON from extraction model'), { retryable: false });
                 }
             }
         }),

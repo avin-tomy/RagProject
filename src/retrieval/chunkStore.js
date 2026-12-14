@@ -28,90 +28,115 @@ function chunkCoversPage(chunk, page) {
 /**
  * @param {() => Promise<Array<{ documentId: string, name: string, chunks: Array<{ text: string, page?: number, pageEnd?: number }> }>>} loadDocuments
  */
-export function createChunkStore(loadDocuments) {
-    let docsPromise = null;
-    const bm25Cache = new Map();
+/**
+ * Built once per store: every chunk (in document order), the chunks of each
+ * document, and an inverted BM25 index (term -> chunks containing it) over all
+ * of them. Searches restricted to some documents filter the postings, so a
+ * different document selection never rebuilds anything.
+ */
+function buildIndex(docs) {
+    const chunks = [];
+    const byDocument = new Map();
+    for (const d of docs || []) {
+        const documentId = String(d.documentId);
+        const own = byDocument.get(documentId) || [];
+        byDocument.set(documentId, own);
+        (d.chunks || []).forEach((c, index) => {
+            if (!c?.text) return;
+            const chunk = {
+                documentId,
+                source: d.name,
+                index,
+                id: `${d.documentId}-${index}`,
+                text: c.text,
+                page: c.page,
+                pageEnd: c.pageEnd ?? undefined,
+            };
+            chunks.push(chunk);
+            own.push(chunk);
+        });
+    }
 
-    async function allChunks(documentIds) {
-        if (!docsPromise) docsPromise = Promise.resolve(loadDocuments());
-        const docs = await docsPromise;
-        const allowed = Array.isArray(documentIds) ? new Set(documentIds.map(String)) : null;
-        const out = [];
-        for (const d of docs || []) {
-            if (allowed && !allowed.has(String(d.documentId))) continue;
-            (d.chunks || []).forEach((c, index) => {
-                if (!c?.text) return;
-                out.push({
-                    documentId: String(d.documentId),
-                    source: d.name,
-                    index,
-                    id: `${d.documentId}-${index}`,
-                    text: c.text,
-                    page: c.page,
-                    pageEnd: c.pageEnd ?? undefined,
-                });
-            });
+    const lengths = new Array(chunks.length);
+    const postings = new Map(); // term -> [chunk position, term frequency, ...]
+    let totalLength = 0;
+    chunks.forEach((c, i) => {
+        const tokens = tokenize(c.text);
+        lengths[i] = tokens.length;
+        totalLength += tokens.length;
+        const tf = new Map();
+        for (const t of tokens) tf.set(t, (tf.get(t) || 0) + 1);
+        for (const [t, f] of tf) {
+            if (!postings.has(t)) postings.set(t, []);
+            postings.get(t).push(i, f);
         }
-        return out;
+    });
+    return { chunks, byDocument, lengths, postings, avgLen: totalLength / (chunks.length || 1) };
+}
+
+/**
+ * @param {() => Promise<Array<{ documentId: string, name: string, chunks: Array<{ text: string, page?: number, pageEnd?: number }> }>>} loadDocuments
+ */
+export function createChunkStore(loadDocuments) {
+    let indexPromise = null;
+
+    function index() {
+        if (!indexPromise) {
+            indexPromise = Promise.resolve().then(loadDocuments).then(buildIndex);
+            indexPromise.catch(() => { indexPromise = null; }); // retry on the next call
+        }
+        return indexPromise;
+    }
+
+    /** Chunks of the given documents (all when not an array), in document order. */
+    function select(idx, documentIds) {
+        if (!Array.isArray(documentIds)) return idx.chunks;
+        const allowed = new Set(documentIds.map(String));
+        return idx.chunks.filter((c) => allowed.has(c.documentId));
     }
 
     async function hasChunks(documentIds) {
-        return (await allChunks(documentIds)).length > 0;
+        const idx = await index();
+        if (!Array.isArray(documentIds)) return idx.chunks.length > 0;
+        return documentIds.some((id) => idx.byDocument.get(String(id))?.length);
     }
 
     async function getPageChunks({ page, documentIds }) {
-        const chunks = await allChunks(documentIds);
-        return chunks.filter((c) => chunkCoversPage(c, page));
-    }
-
-    async function bm25Index(documentIds) {
-        const key = Array.isArray(documentIds) ? [...documentIds].sort().join(',') : '*';
-        if (bm25Cache.has(key)) return bm25Cache.get(key);
-
-        const chunks = await allChunks(documentIds);
-        const docTokens = chunks.map((c) => tokenize(c.text));
-        const df = new Map();
-        for (const tokens of docTokens) {
-            for (const t of new Set(tokens)) df.set(t, (df.get(t) || 0) + 1);
-        }
-        const avgLen = docTokens.reduce((s, t) => s + t.length, 0) / (docTokens.length || 1);
-        const tf = docTokens.map((tokens) => {
-            const m = new Map();
-            for (const t of tokens) m.set(t, (m.get(t) || 0) + 1);
-            return m;
-        });
-        const index = { chunks, tf, lengths: docTokens.map((t) => t.length), df, avgLen, n: chunks.length };
-        bm25Cache.set(key, index);
-        return index;
+        return select(await index(), documentIds).filter((c) => chunkCoversPage(c, page));
     }
 
     async function keywordSearch({ query, k = 6, documentIds }) {
         const terms = [...new Set(tokenize(query))];
         if (terms.length === 0) return [];
-        const { chunks, tf, lengths, df, avgLen, n } = await bm25Index(documentIds);
+        const { chunks, lengths, postings, avgLen } = await index();
+        const allowed = Array.isArray(documentIds) ? new Set(documentIds.map(String)) : null;
+        const n = chunks.length;
         const k1 = 1.2;
         const b = 0.75;
-        const scored = [];
-        for (let i = 0; i < chunks.length; i++) {
-            let score = 0;
-            let matched = 0;
-            for (const t of terms) {
-                const f = tf[i].get(t);
-                if (!f) continue;
-                matched++;
-                const nt = df.get(t) || 0;
-                const idf = Math.log(1 + (n - nt + 0.5) / (nt + 0.5));
-                score += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + (b * lengths[i]) / (avgLen || 1))));
+        const scores = new Map(); // chunk position -> { score, matched }
+        for (const t of terms) {
+            const list = postings.get(t);
+            if (!list) continue;
+            const nt = list.length / 2;
+            const idf = Math.log(1 + (n - nt + 0.5) / (nt + 0.5));
+            for (let p = 0; p < list.length; p += 2) {
+                const i = list[p];
+                if (allowed && !allowed.has(chunks[i].documentId)) continue;
+                const f = list[p + 1];
+                const s = scores.get(i) || { score: 0, matched: 0 };
+                s.score += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + (b * lengths[i]) / (avgLen || 1))));
+                s.matched++;
+                scores.set(i, s);
             }
-            if (score > 0) scored.push({ ...chunks[i], score, matchedTerms: matched });
         }
         // Require at least half of the query terms (or 1 for short queries) to
         // avoid flooding the context with chunks that share one common word.
         const minTerms = Math.max(1, Math.ceil(terms.length / 2));
-        return scored
-            .filter((c) => c.matchedTerms >= Math.min(minTerms, terms.length))
-            .sort((a, b2) => b2.score - a.score)
-            .slice(0, k);
+        return [...scores]
+            .filter(([, s]) => s.score > 0 && s.matched >= minTerms)
+            .sort((x, y) => y[1].score - x[1].score)
+            .slice(0, k)
+            .map(([i, s]) => ({ ...chunks[i], score: s.score, matchedTerms: s.matched }));
     }
 
     return { getPageChunks, keywordSearch, hasChunks };

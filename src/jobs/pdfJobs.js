@@ -23,12 +23,13 @@ async function removeFile(p) {
  * builds, run through the shared job queue, plus restart recovery.
  *
  * @param {{
- *   queue: ReturnType<import('./jobQueue.js').createJobQueue>,
+ *   queue: ReturnType<import('./jobQueue.js').createJobQueue>,       vector indexing
+ *   graphQueue?: ReturnType<import('./jobQueue.js').createJobQueue>, graph builds (default: `queue`)
  *   sharedIndexName: string,
  *   onDocumentsChanged?: (userId: string) => void,
  * }} deps
  */
-export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () => {} }) {
+export function createPdfJobs({ queue, graphQueue = queue, sharedIndexName, onDocumentsChanged = () => {} }) {
     const update = (id, fields) => Pdf.updateOne({ _id: id }, { $set: fields });
 
     // ---- Vector indexing ----------------------------------------------------
@@ -170,11 +171,11 @@ export function createPdfJobs({ queue, sharedIndexName, onDocumentsChanged = () 
     }
 
     function enqueueGraph(pdf) {
-        return queue.enqueue({ id: `graph:${pdf._id}`, userId: String(pdf.userId), type: 'graph', run: () => runGraphJob(pdf._id) });
+        return graphQueue.enqueue({ id: `graph:${pdf._id}`, userId: String(pdf.userId), type: 'graph', run: () => runGraphJob(pdf._id) });
     }
 
     function queuePosition(pdf) {
-        return queue.position(`index:${pdf._id}`) || queue.position(`graph:${pdf._id}`);
+        return queue.position(`index:${pdf._id}`) || graphQueue.position(`graph:${pdf._id}`);
     }
 
     // ---- Deletion -------------------------------------------------------------

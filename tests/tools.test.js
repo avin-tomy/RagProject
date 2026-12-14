@@ -139,7 +139,11 @@ test('extract_tables returns page content and detects table rows', async (t) => 
     const tool = createExtractTablesTool({}, { documents: [{ name: 'R.pdf', documentId: 'd' }], chunkStore });
     const out = JSON.parse(await tool.invoke({ page: 4 }));
     assert.equal(out.hasTables, true);
-    assert.deepEqual(out.tableLines, ['Total income | 1,541 | 1,725 | 441', 'CRAR 34.0% 37.1% 38.7%']);
+    assert.equal(out.tableLineCount, 2);
+    assert.match(out.content, /Total income \| 1,541 \| 1,725 \| 441/);
+    // The rows are not repeated outside the page content.
+    assert.equal(out.tableLines, undefined);
+    assert.deepEqual(findTableLines('Intro text\nTotal income | 1,541 | 1,725 | 441'), ['Total income | 1,541 | 1,725 | 441']);
     assert.deepEqual(findTableLines('Just a sentence.'), []);
 });
 

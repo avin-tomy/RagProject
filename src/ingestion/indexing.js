@@ -17,8 +17,24 @@ import { logger } from '../utils/logger.js';
 
 // Smaller batches isolate failures and show progress on large documents.
 export const INDEX_BATCH_SIZE = 50;
+// Batches embedded / written at once (they used to run one after another).
+export const INDEX_BATCH_CONCURRENCY = 4;
 
 const RETRY = { maxAttempts: DEFAULT_MAX_ATTEMPTS, baseDelayMs: DEFAULT_RETRY_BASE_DELAY_MS };
+
+/** Run `fn` over `items` with at most `limit` in flight; results keep input order. */
+async function mapConcurrent(items, limit, fn) {
+    const results = new Array(items.length);
+    let next = 0;
+    const worker = async () => {
+        while (next < items.length) {
+            const i = next++;
+            results[i] = await fn(items[i], i);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    return results;
+}
 
 /**
  * Make sure the shared Pinecone index exists with the right dimension and
@@ -103,6 +119,7 @@ export async function embedBatches(chunkedDocs, chunkIds, embeddingModel, batchS
     const {
         maxAttempts = RETRY.maxAttempts,
         baseDelayMs = RETRY.baseDelayMs,
+        concurrency = INDEX_BATCH_CONCURRENCY,
         // Text actually embedded for a chunk (e.g. with a document-name prefix).
         // The stored pageContent is unchanged.
         textForEmbedding = (doc) => doc.pageContent || '',
@@ -110,11 +127,8 @@ export async function embedBatches(chunkedDocs, chunkIds, embeddingModel, batchS
 
     validateRetryOptions({ maxAttempts, baseDelayMs });
     const batches = partitionIntoBatches(chunkedDocs, chunkIds, batchSize);
-    const prepared = [];
-    const failures = [];
-    let embedded = 0;
 
-    for (const batch of batches) {
+    const outcomes = await mapConcurrent(batches, concurrency, async (batch) => {
         const label = describeBatch(batch, batches.length);
         const texts = batch.docs.map((doc) => String(textForEmbedding(doc) ?? '').trim() || '[empty]');
         const result = await withRetry(
@@ -122,41 +136,40 @@ export async function embedBatches(chunkedDocs, chunkIds, embeddingModel, batchS
             { label: `${label} embedding`, maxAttempts, baseDelayMs }
         );
         if (!result.ok) {
-            failures.push({ label, message: result.message, attempts: result.attempts });
-            continue;
+            return { failure: { label, message: result.message, attempts: result.attempts } };
         }
         if (!Array.isArray(result.value) || result.value.length !== batch.docs.length) {
-            failures.push({ label, message: `Expected ${batch.docs.length} embeddings, got ${result.value?.length ?? 0}`, attempts: result.attempts });
-            continue;
+            return { failure: { label, message: `Expected ${batch.docs.length} embeddings, got ${result.value?.length ?? 0}`, attempts: result.attempts } };
         }
         if (result.value.some((v) => !Array.isArray(v) || v.length === 0)) {
-            failures.push({ label, message: 'One or more embeddings came back empty', attempts: result.attempts });
-            continue;
+            return { failure: { label, message: 'One or more embeddings came back empty', attempts: result.attempts } };
         }
-        prepared.push({ ...batch, vectors: result.value });
-        embedded += batch.docs.length;
         logger.debug(`  ${label}: embedded`);
-    }
+        return { batch: { ...batch, vectors: result.value } };
+    });
 
+    const prepared = outcomes.filter((o) => o.batch).map((o) => o.batch);
+    const failures = outcomes.filter((o) => o.failure).map((o) => o.failure);
+    const embedded = prepared.reduce((sum, b) => sum + b.docs.length, 0);
     return { total: chunkedDocs.length, embedded, batches: batches.length, prepared, failures };
 }
 
 export async function upsertBatches(preparedBatches, vectorStore, options = {}) {
-    const { maxAttempts = RETRY.maxAttempts, baseDelayMs = RETRY.baseDelayMs } = options;
+    const { maxAttempts = RETRY.maxAttempts, baseDelayMs = RETRY.baseDelayMs, concurrency = INDEX_BATCH_CONCURRENCY } = options;
     validateRetryOptions({ maxAttempts, baseDelayMs });
 
     const total = preparedBatches.reduce((sum, batch) => sum + batch.docs.length, 0);
-    const failures = [];
-    let succeeded = 0;
-    for (const batch of preparedBatches) {
+    const results = await mapConcurrent(preparedBatches, concurrency, async (batch) => {
         const label = describeBatch(batch, preparedBatches.length);
         const result = await withRetry(
             () => vectorStore.addVectors(batch.vectors, batch.docs, { ids: batch.ids }),
             { label: `${label} upsert`, maxAttempts, baseDelayMs }
         );
-        if (result.ok) succeeded += batch.docs.length;
-        else failures.push({ label, message: result.message, attempts: result.attempts });
-    }
+        return { batch, label, result };
+    });
+    const failures = results.filter((r) => !r.result.ok)
+        .map((r) => ({ label: r.label, message: r.result.message, attempts: r.result.attempts }));
+    const succeeded = results.filter((r) => r.result.ok).reduce((sum, r) => sum + r.batch.docs.length, 0);
     return { total, succeeded, failures };
 }
 

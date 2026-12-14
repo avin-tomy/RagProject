@@ -97,16 +97,25 @@ export function isBlanketRefusal(text) {
     return !/\[Page\s*\d/i.test(t);
 }
 
-const CONVERSATIONAL_PATTERNS = [
-    /^(hi|hello|hey|thanks|thank you|thx|ty|great|awesome|perfect|helpful|got it|ok|okay|sure|bye|goodbye|cool|nice|appreciate|cheers)\b/i,
-    /^(that'?s? (it|all|great|helpful|perfect|awesome)|you'?re (welcome|helpful)|no (problem|worries))\b/i,
-];
+const SMALL_TALK = /^(?:hi|hello|hey|thanks|thank you|thx|ty|great|awesome|perfect|helpful|got it|ok|okay|sure|bye|goodbye|cool|nice|appreciate(?: it)?|cheers|that'?s? (?:it|all|great|helpful|perfect|awesome)|you'?re (?:welcome|helpful)|no (?:problem|worries))\b[\s!.,]*/i;
+const SMALL_TALK_TAIL = /^(?:(?:there|again|so much|a lot|very much|everyone|all|for (?:that|this|the help|your help)|you|mate|work|job|how are you(?: doing)?)\b[\s!.,?]*)*$/i;
 
+/**
+ * Greetings and thanks with nothing else in them. "Hi, what is EBITDA?" or
+ * "ok so what was the revenue" are questions and must go to retrieval.
+ */
 export function isConversational(question) {
-    const text = String(question ?? '').trim();
-    return Boolean(text) && text.split(/\s+/).length <= 4 && CONVERSATIONAL_PATTERNS.some((p) => p.test(text));
+    let text = String(question ?? '').trim();
+    if (!text || text.split(/\s+/).length > 6) return false;
+    let matched = false;
+    for (let m = SMALL_TALK.exec(text); m && m[0]; m = SMALL_TALK.exec(text)) {
+        matched = true;
+        text = text.slice(m[0].length);
+    }
+    return matched && SMALL_TALK_TAIL.test(text);
 }
 
+// Small talk is answered without a model call: it is instant and free.
 function cannedReply(question) {
     const text = String(question ?? '').trim().toLowerCase();
     if (/^(hi|hello|hey)\b/.test(text)) return 'Hello! How can I help you today?';
@@ -237,7 +246,12 @@ export function createChatSession({
 
     const retryOptions = { maxAttempts: DEFAULT_MAX_ATTEMPTS, baseDelayMs: DEFAULT_RETRY_BASE_DELAY_MS, ...retry };
     const docs = documents || [];
-    const scope = { documentFilter, documents: docs, chunkStore };
+    // Passages already returned while answering the current question. Every
+    // agent step resends all earlier tool results, so a passage repeated by a
+    // later search or page read is replaced by a short reference instead of
+    // being paid for (and read) again on every remaining step.
+    const shown = new Set();
+    const scope = { documentFilter, documents: docs, chunkStore, shown };
 
     const searchTool = createSearchTool(vectorStore, { scoreThreshold, defaultTopK: topK, ...scope });
     const pageTool = createPageContentTool(vectorStore, scope);
@@ -249,11 +263,12 @@ export function createChatSession({
         createDocumentListTool(docs),
     ];
     if (tenantKey && graph.getDriver()) {
+        const graphScope = { documents: docs, shown };
         tools.push(
-            createGraphTool(tenantKey, { documents: docs }),
-            createCompareDocumentsTool(tenantKey, { documents: docs }),
-            createRelatedEntitiesTool(tenantKey, { documents: docs }),
-            createExploreRelationshipTool(tenantKey, { documents: docs }),
+            createGraphTool(tenantKey, graphScope),
+            createCompareDocumentsTool(tenantKey, graphScope),
+            createRelatedEntitiesTool(tenantKey, graphScope),
+            createExploreRelationshipTool(tenantKey, graphScope),
         );
     }
     const toolByName = Object.fromEntries(tools.map((t) => [t.name, t]));
@@ -296,20 +311,10 @@ export function createChatSession({
         }
     }
 
-    async function smallTalk(question) {
-        const messages = [
-            new SystemMessage('You are a friendly assistant. Respond naturally and concisely (1-3 sentences). Do not search any documents. If the user asks a factual question about a document, gently point them to ask it directly.'),
-            ...chatHistory,
-            new HumanMessage(question),
-        ];
-        const result = await invoke(model, messages, 'Conversational reply');
-        const reply = result.ok ? toText(result.value.content).trim() : '';
-        return reply || cannedReply(question);
-    }
-
     // "Summarize page 4": read the page and answer from it directly. Only
     // when one document is in scope, otherwise "page 4" is ambiguous.
     async function answerFromPage(question, page) {
+        shown.clear();
         const parsed = parseToolResult(await pageTool.invoke({ page }));
         if ((parsed.chunks ?? 0) === 0) return null;
         const messages = [
@@ -322,19 +327,12 @@ export function createChatSession({
     }
 
     async function runAgent(question) {
+        shown.clear();
         const messages = [
             new SystemMessage({ content: [{ type: 'text', text: systemPrompt(docs, Boolean(toolByName.query_graph)), cache_control: { type: 'ephemeral' } }] }),
             ...chatHistory.slice(-PROMPT_HISTORY),
             new HumanMessage(question),
         ];
-
-        // Force a tool call on the first step where the model supports it.
-        // Some models reject tool_choice "required"; for those, fall back to
-        // automatic tool choice (and remember it) instead of failing.
-        const modelKey = String(model?.model ?? model?.modelName ?? '');
-        const firstStepModel = NO_FORCED_TOOL_CHOICE.has(modelKey)
-            ? agentModel
-            : model.bindTools(tools, { tool_choice: 'required' });
 
         let finalAnswer = null;
         let hasContext = false;
@@ -342,6 +340,33 @@ export function createChatSession({
         let searched = false;
         let nudged = false;
         let extraRound = false;
+
+        // Search the question itself before the first model call, shown to
+        // the model as a search it already made. Nearly every question's
+        // first step was exactly this search, so a simple question now takes
+        // one model round trip instead of two; the model still decides
+        // whether to search further.
+        const prefetchArgs = { query: question, topK };
+        const prefetchRaw = await runTool({ name: searchTool.name, args: prefetchArgs });
+        const prefetched = toolFoundContext(searchTool.name, parseToolResult(prefetchRaw));
+        if (prefetched) {
+            const id = 'prefetch_search';
+            messages.push(
+                new AIMessage({ content: '', tool_calls: [{ id, name: searchTool.name, args: prefetchArgs, type: 'tool_call' }] }),
+                new ToolMessage({ tool_call_id: id, name: searchTool.name, content: prefetchRaw }),
+            );
+            searched = true;
+            hasContext = true;
+        }
+
+        // Without prefetched evidence, force a tool call on the first step
+        // where the model supports it. Some models reject tool_choice
+        // "required"; for those, fall back to automatic tool choice (and
+        // remember it) instead of failing.
+        const modelKey = String(model?.model ?? model?.modelName ?? '');
+        const firstStepModel = prefetched || NO_FORCED_TOOL_CHOICE.has(modelKey)
+            ? agentModel
+            : model.bindTools(tools, { tool_choice: 'required' });
 
         for (let step = 1; step <= maxAgentSteps; step++) {
             const stepModel = step === 1 ? firstStepModel : agentModel;
@@ -397,15 +422,8 @@ export function createChatSession({
         }
 
         if (finalAnswer === null) {
-            // Out of steps (or an empty reply). If nothing was found yet, try
-            // the original question once, then ask for a final answer.
-            if (!hasContext) {
-                const parsed = parseToolResult(await runTool({ name: searchTool.name, args: { query: question, topK } }));
-                if ((parsed.count ?? 0) > 0) {
-                    hasContext = true;
-                    messages.push(new HumanMessage(`Retrieved context (fallback search):\n${parsed.context}`));
-                }
-            }
+            // Out of steps (or an empty reply): ask for a final answer. (The
+            // question itself was already searched before the first step.)
             const finalizer = model.bindTools([]);
             const finalMessages = [
                 ...messages,
@@ -434,7 +452,7 @@ export function createChatSession({
     /** Answer one question; the turn is added to the session history. */
     async function ask(question) {
         const q = String(question ?? '').trim();
-        if (isConversational(q)) return remember(q, await smallTalk(q));
+        if (isConversational(q)) return remember(q, cannedReply(q));
 
         const page = parsePageNumber(q);
         if (page && isSimplePageQuestion(q) && docs.length <= 1) {

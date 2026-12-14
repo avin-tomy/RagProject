@@ -322,8 +322,10 @@ export async function checkCapacity({
     maxRelationships = GRAPH_MAX_RELATIONSHIPS,
 } = {}) {
     if (!driver) return { ok: false, message: 'Neo4j is not connected' };
-    const [n] = await run('MATCH (n) RETURN count(n) AS c', {}, { read: true });
-    const [r] = await run('MATCH ()-[r]->() RETURN count(r) AS c', {}, { read: true });
+    const [[n], [r]] = await Promise.all([
+        run('MATCH (n) RETURN count(n) AS c', {}, { read: true }),
+        run('MATCH ()-[r]->() RETURN count(r) AS c', {}, { read: true }),
+    ]);
     const nodes = toPlain(n.get('c'));
     const relationships = toPlain(r.get('c'));
     const ok = nodes < maxNodes && relationships < maxRelationships;
@@ -420,37 +422,34 @@ export async function linkEntities(tenantKey, mention, { documentIds = null, lim
     const params = { m, docIds: documentIds, limit: neo4j.int(limit) };
     const inScope = `($docIds IS NULL OR EXISTS { MATCH (c:Chunk {indexName: $indexName})-[:MENTIONS]->(e) WHERE c.documentId IN $docIds })`;
 
-    const exact = await queryGraph(tenantKey,
+    // Exact and fuzzy lookups run at once: the exact one rarely fills the
+    // limit on its own, so running them in sequence cost a round trip.
+    const exactQuery = queryGraph(tenantKey,
         `MATCH (e:Entity {indexName: $indexName})
          WHERE (toLower(e.name) = toLower($m) OR any(a IN coalesce(e.aliases, []) WHERE toLower(a) = toLower($m)))
            AND ${inScope}
          RETURN e.name AS name, e.type AS type, 100.0 AS score
          LIMIT $limit`,
         params);
-    const results = [...exact.records];
+    const fuzzyQuery = queryGraph(tenantKey,
+        `CALL db.index.fulltext.queryNodes('${ENTITY_SEARCH_INDEX}', $q) YIELD node AS e, score
+         WHERE e.indexName = $indexName AND ${inScope}
+         RETURN e.name AS name, e.type AS type, score
+         LIMIT $limit`,
+        { ...params, q: entitySearchQuery(m) })
+        // Full-text index missing: substring match.
+        .catch(() => queryGraph(tenantKey,
+            `MATCH (e:Entity {indexName: $indexName})
+             WHERE (toLower(e.name) CONTAINS toLower($m) OR any(a IN coalesce(e.aliases, []) WHERE toLower(a) CONTAINS toLower($m)))
+               AND ${inScope}
+             RETURN e.name AS name, e.type AS type, 1.0 AS score
+             LIMIT $limit`,
+            params));
+    const [exact, fuzzy] = await Promise.all([exactQuery, fuzzyQuery]);
 
-    if (results.length < limit) {
-        let fuzzy;
-        try {
-            fuzzy = await queryGraph(tenantKey,
-                `CALL db.index.fulltext.queryNodes('${ENTITY_SEARCH_INDEX}', $q) YIELD node AS e, score
-                 WHERE e.indexName = $indexName AND ${inScope}
-                 RETURN e.name AS name, e.type AS type, score
-                 LIMIT $limit`,
-                { ...params, q: entitySearchQuery(m) });
-        } catch {
-            // Full-text index missing: substring match.
-            fuzzy = await queryGraph(tenantKey,
-                `MATCH (e:Entity {indexName: $indexName})
-                 WHERE (toLower(e.name) CONTAINS toLower($m) OR any(a IN coalesce(e.aliases, []) WHERE toLower(a) CONTAINS toLower($m)))
-                   AND ${inScope}
-                 RETURN e.name AS name, e.type AS type, 1.0 AS score
-                 LIMIT $limit`,
-                params);
-        }
-        for (const r of fuzzy.records) {
-            if (!results.some((x) => x.name === r.name && x.type === r.type)) results.push(r);
-        }
+    const results = [...exact.records];
+    for (const r of fuzzy.records) {
+        if (!results.some((x) => x.name === r.name && x.type === r.type)) results.push(r);
     }
     return results.slice(0, limit);
 }

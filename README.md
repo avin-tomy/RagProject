@@ -49,6 +49,7 @@ cp .env.example .env
 | `MAX_PENDING_PER_USER` | no | 10 | PDFs a user may have queued/indexing at once |
 | `INDEX_CONCURRENCY` | no | 2 | Indexing jobs running at once on the server |
 | `INDEX_CONCURRENCY_PER_USER` | no | 1 | Indexing jobs running at once per user |
+| `GRAPH_JOB_CONCURRENCY` | no | 2 | Knowledge-graph builds running at once (separate queue from indexing, one per user) |
 | `GRAPH_CONCURRENCY` | no | 8 | Entity-extraction LLM calls in flight across all graph builds |
 | `GRAPH_MAX_NODES` / `GRAPH_MAX_RELATIONSHIPS` | no | 180000 / 360000 | Stop building new graphs before Neo4j is full |
 | `CHUNK_CACHE_MAX_USERS` / `CHUNK_CACHE_MAX_MB` / `CHUNK_CACHE_TTL_MINUTES` | no | 50 / 200 / 15 | In-memory chunk + keyword-index cache |
@@ -119,7 +120,7 @@ The app is tuned for questions about how things are connected (family trees, own
 ## Multiple PDFs and users
 
 - Select or drop up to 10 PDFs at once; each is uploaded separately and shown with its own progress.
-- Uploads go through an in-process **job queue**: at most `INDEX_CONCURRENCY` jobs on the server and `INDEX_CONCURRENCY_PER_USER` per user, first-in first-out, so one user's batch cannot starve others or trigger rate limits. Queued PDFs show their queue position.
+- Uploads go through an in-process **job queue**: at most `INDEX_CONCURRENCY` jobs on the server and `INDEX_CONCURRENCY_PER_USER` per user, first-in first-out, so one user's batch cannot starve others or trigger rate limits. Graph builds run in a second queue (`GRAPH_JOB_CONCURRENCY`), so a build that takes many minutes never delays indexing of new uploads. Queued PDFs show their queue position.
 - Limits per user: `MAX_PDFS_PER_USER` total, `MAX_PENDING_PER_USER` waiting at once (HTTP 429 with a clear message).
 - On restart, queued/interrupted uploads and graph builds are re-queued from MongoDB (if the uploaded file is still on disk; on hosts with ephemeral disks a redeploy loses unfinished uploads, which are marked failed).
 - Duplicate file names get distinct display names (`report (2).pdf`), so every document can be targeted by name.

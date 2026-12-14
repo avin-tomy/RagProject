@@ -73,6 +73,14 @@ export function createQueryRouter({ chunkCache, sharedIndexName }) {
     const perDay = rateLimit({ windowMs: 24 * 60 * 60 * 1000, max: QUESTIONS_PER_DAY, key: byUser,
         message: (s) => `You have reached the limit of ${QUESTIONS_PER_DAY} questions per day. Please try again in ${formatWait(s)}.` });
 
+    // Clients are stateless; build them once instead of on every question.
+    let clients = null;
+    const getClients = () => (clients ??= {
+        pinecone: createPineconeClient(),
+        embeddings: createEmbeddingModel(),
+        chat: createChatModel(),
+    });
+
     // The shared index's configuration rarely changes; check it at most every
     // few minutes instead of on every question.
     let indexCheck = { at: 0, promise: null };
@@ -103,7 +111,15 @@ export function createQueryRouter({ chunkCache, sharedIndexName }) {
             return res.status(400).json({ error: `Questions are limited to ${MAX_QUESTION_CHARS} characters.` });
         }
         try {
-            const user = await User.findById(req.user.id);
+            // Documents the user may query. Display names are computed over all of
+            // the user's PDFs so they match what the dashboard shows. (Both
+            // lookups are keyed by the token's user id, so they run at once.)
+            const [user, pdfs] = await Promise.all([
+                User.findById(req.user.id).select('tenantKey').lean(),
+                Pdf.find({ userId: req.user.id })
+                    .select('originalName createdAt status phase pageCount chunkCount graphEnabled graphRequested warning')
+                    .lean(),
+            ]);
             if (!user) return res.status(404).json({ error: 'User not found' });
 
             // Only real conversation turns are sent to the model: UI-only messages
@@ -111,19 +127,13 @@ export function createQueryRouter({ chunkCache, sharedIndexName }) {
             const priorTurns = sanitizeHistory(history);
             const reply = (answer) => res.json({ answer });
 
-            // Documents the user may query. Display names are computed over all of
-            // the user's PDFs so they match what the dashboard shows.
-            const allPdfs = withDisplayNames(await Pdf.find({ userId: user._id })
-                .select('originalName createdAt status phase pageCount chunkCount graphEnabled graphRequested warning')
-                .lean());
-            const { queryable, documents } = documentScope(allPdfs, documentIds);
+            const { queryable, documents } = documentScope(withDisplayNames(pdfs), documentIds);
             if (queryable.length === 0) return reply(NO_DOCUMENTS);
 
-            const pinecone = createPineconeClient();
+            const { pinecone, embeddings, chat } = getClients();
             if (!(await checkSharedIndex(pinecone))) return reply(NO_DOCUMENTS);
 
-            const embeddingModel = createEmbeddingModel();
-            const vectorStore = await PineconeStore.fromExistingIndex(embeddingModel, {
+            const vectorStore = await PineconeStore.fromExistingIndex(embeddings, {
                 pineconeIndex: pinecone.Index(sharedIndexName),
                 namespace: user.tenantKey,
             });
@@ -141,7 +151,7 @@ export function createQueryRouter({ chunkCache, sharedIndexName }) {
 
             const session = createChatSession({
                 vectorStore,
-                model: createChatModel(),
+                model: chat,
                 scoreThreshold: getScoreThreshold(),
                 tenantKey: user.tenantKey,
                 documentFilter,

@@ -40,6 +40,9 @@ export const MAX_PENDING_PER_USER = positiveIntEnv('MAX_PENDING_PER_USER', 10);
 // Indexing jobs running at once on this server, and per user.
 export const INDEX_CONCURRENCY = positiveIntEnv('INDEX_CONCURRENCY', 2);
 export const INDEX_CONCURRENCY_PER_USER = positiveIntEnv('INDEX_CONCURRENCY_PER_USER', 1);
+// Knowledge-graph builds (which take many minutes) run in their own queue, so
+// they never hold up vector indexing, which makes a PDF searchable.
+export const GRAPH_JOB_CONCURRENCY = positiveIntEnv('GRAPH_JOB_CONCURRENCY', 2);
 // Entity-extraction LLM calls in flight across all graph builds on this server.
 export const GRAPH_CONCURRENCY = positiveIntEnv('GRAPH_CONCURRENCY', 8);
 // Stop building new graphs before the Neo4j instance runs out of space
@@ -134,12 +137,24 @@ function openRouterConfiguration() {
     };
 }
 
+// Every model call is already wrapped in withRetry (utils/retry.js), which
+// honours Retry-After. LangChain's own retries (6 by default) multiplied with
+// it into up to 21 attempts per call, so they are turned off. Timeouts bound
+// a hung request (the client default is 10 minutes).
+const CLIENT_RETRIES = 0;
+const EMBEDDING_TIMEOUT_MS = 60 * 1000;
+const CHAT_TIMEOUT_MS = 120 * 1000;
+// Reasoning extraction calls take 60-110 s.
+const EXTRACTION_TIMEOUT_MS = 6 * 60 * 1000;
+
 export function createEmbeddingModel() {
     return new OpenAIEmbeddings({
         apiKey: requireEnv('OPENROUTER_API_KEY'),
         model: EMBEDDING_MODEL,
         encodingFormat: 'float',
         ...(EXPLICIT_DIMENSION ? { dimensions: EXPLICIT_DIMENSION } : {}),
+        maxRetries: CLIENT_RETRIES,
+        timeout: EMBEDDING_TIMEOUT_MS,
         configuration: openRouterConfiguration(),
     });
 }
@@ -149,6 +164,8 @@ export function createChatModel() {
         apiKey: requireEnv('OPENROUTER_API_KEY'),
         model: CHAT_MODEL,
         temperature: 0.3,
+        maxRetries: CLIENT_RETRIES,
+        timeout: CHAT_TIMEOUT_MS,
         configuration: openRouterConfiguration(),
     });
 }
@@ -170,6 +187,8 @@ export function createExtractionModel() {
         apiKey: requireEnv('OPENROUTER_API_KEY'),
         model: process.env.EXTRACTION_MODEL?.trim() || CHAT_MODEL,
         temperature: 0,
+        maxRetries: CLIENT_RETRIES,
+        timeout: EXTRACTION_TIMEOUT_MS,
         configuration: openRouterConfiguration(),
         modelKwargs: {
             response_format: { type: 'json_object' },
