@@ -46,7 +46,7 @@ a:hover { text-decoration: underline; }
   box-shadow: var(--shadow);
 }
 
-.card h1 { margin: 0 0 6px; font-size: 26px; color: var(--text); }
+.card h1 { margin: 0 0 6px; font-size: 20px; color: var(--text); }
 .card .subtitle { color: var(--muted); margin: 0 0 24px; font-size: 14px; }
 
 .field { margin-bottom: 16px; }
@@ -108,11 +108,11 @@ a:hover { text-decoration: underline; }
   margin-bottom: 20px;
 }
 .brand .logo {
-  width: 36px; height: 36px; border-radius: 10px;
+  width: 44px; height: 44px; border-radius: 12px; font-size: 20px;
   background: var(--accent);
   display: grid; place-items: center; font-weight: 800; color: white;
 }
-.brand .name { font-weight: 700; font-size: 18px; color: var(--text); }
+.brand .name { font-weight: 700; font-size: 26px; color: var(--text); }
 
 /* Dashboard */
 .dash {

@@ -30,8 +30,8 @@ export default function Signup() {
     <div className="app-shell">
       <div className="card">
         <div className="brand">
-          <div className="logo">R</div>
-          <div className="name">RAG Studio</div>
+          <div className="logo">D</div>
+          <div className="name">Document AI</div>
         </div>
         <h1>Create account</h1>
         <p className="subtitle">Start indexing your PDFs in seconds.</p>

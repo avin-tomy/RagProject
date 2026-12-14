@@ -165,7 +165,7 @@ export default function Dashboard() {
   return (
     <div className="dash">
       <header className="dash-header">
-        <h1>Dashboard</h1>
+        <h1>Document AI</h1>
         <div className="dash-header-right">
           <div className="user">{user.email}</div>
           <button className="btn btn-ghost btn-inline" onClick={() => setConfirmLogout(true)}>Log out</button>
